@@ -1,0 +1,11 @@
+# Model log (build-session economy)
+
+## Current
+| type | setting | model version | passes in a row |
+|---|---|---|---|
+| feature | Opus Medium (one step above the Sonnet Medium default) | claude-opus-5-5 | 1 |
+
+## Results (keep the last 5 per type and setting)
+| date | type | setting | model version | pass or rework | note |
+|---|---|---|---|---|---|
+| 2026-12-05 | feature | Opus Medium | claude-opus-5-5 | pass | 3.0.3: fonts moved out to @resource (1.99 MB -> 1.05 MB); 15 browser checks passed |
