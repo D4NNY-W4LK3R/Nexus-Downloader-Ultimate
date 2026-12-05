@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Nexus Downloader Ultimate
 // @namespace    NexusDownloaderUltimate
-// @version      3.0.4
+// @version      3.0.4.1
 // @homepageURL  https://github.com/D4NNY-W4LK3R/nexus-downloader-ultimate
 // @supportURL   https://github.com/D4NNY-W4LK3R/nexus-downloader-ultimate/issues
 // @description  Tired of opening every Nexus Mods page just to download files one by one? Want to download multiple mods without creating an official Nexus collection? Nexus Downloader Ultimate makes it easier. Choose the exact mod files you want, organize them into your own collections, and download them together in just a few clicks!
@@ -68,7 +68,7 @@ var NDU3;
 (function (NDU3) {
     NDU3.IDENTITY = Object.freeze({
         "name": "Nexus Downloader Ultimate",
-        "version": "3.0.0-rc.121-governor",
+        "version": "3.0.0-rc.122-governor",
         "variant": NDU3.buildVariant(),
         "author": "D4NNY-W4LK3R",
         "storageSchema": 3,
@@ -633,9 +633,20 @@ html[data-ndu-guide-intent] ::target-text { background:transparent!important; co
             .some(n => supportOwnLabel(n) === "permissions and credits" && !n.closest?.(SUPPORT_SKIP));
     }
     NDU3.donationsAbsent = donationsAbsent;
-    /** The page's Endorse control: { el, endorsed } or null. */
-    function locateEndorseControl(doc) {
+    /**
+     * The page's Endorse control: { el, endorsed } or null. Signed-in Nexus mod pages (seen Dec 2026):
+     * <li id="action-endorse-<gameId>-<modId>"><a class="btn inline-flex show-btn-icon endorse-mod" aria-label="Endorse (510.7k endorsements)"
+     * data-mod-id="12604" data-positive="1">…510.7k</a>. It shows only a count, so it is found by class and mod ID first.
+     * data-positive="1" means the click would endorse; "0" means the user has already endorsed (the click would withdraw it).
+     */
+    function locateEndorseControl(doc, modId = 0) {
         if (!doc?.querySelectorAll) return null;
+        const own = Array.from(doc.querySelectorAll("a.endorse-mod,button.endorse-mod")).filter(el => !el.closest?.(SUPPORT_SKIP));
+        const exact = own.find(el => Number(el.getAttribute("data-mod-id")) === Number(modId)) || (modId ? null : own[0]) || own.find(el => el.closest?.('[id^="action-endorse-"]'));
+        if (exact) {
+            const label = normalizeGuideHeading(exact.getAttribute("aria-label") || "");
+            return { el: exact, endorsed: exact.getAttribute("data-positive") === "0" || /^(unendorse|endorsed|abstain)/.test(label) };
+        }
         for (const el of Array.from(doc.querySelectorAll('.endorse-mod,#action-endorse a,button,a,[role="button"]')).slice(0, 5000)) {
             if (el.closest?.(SUPPORT_SKIP)) continue;
             const label = normalizeGuideHeading(el.getAttribute("aria-label") || el.textContent || "");
@@ -713,7 +724,7 @@ html[data-ndu-guide-intent] ::target-text { background:transparent!important; co
                 if (!absentSince) absentSince = Date.now();
                 if (Date.now() - absentSince < 1500) return;   // two looks, 1.5 s apart, before saying there is none
                 done = true; stop();
-                const endorse = locateEndorseControl(document);
+                const endorse = locateEndorseControl(document, intent.modId);
                 if (endorse && !endorse.endorsed) { light(endorse.el); say("NDU: this mod doesn't list donations. Endorsing it (highlighted) is free and shows the creator their work is valued."); }
                 else if (endorse) { light(endorse.el); say("NDU: this mod doesn't list donations, and you've already endorsed it. Thank you!"); }
                 else say("NDU: this mod doesn't list donations. Endorsing it on this page is free and shows the creator their work is valued.");

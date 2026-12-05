@@ -352,9 +352,19 @@ async function openFiles(page) {
       assert.deepStrictEqual(r.nav, []); assert(/donation options/.test(r.notice), r.notice); assert.deepStrictEqual(r.errors, []);
     });
   }
+  // Signed-in Nexus header buttons, as reported from the live site: the Endorse button shows only a count.
+  const realEndorse = (positive, modId = 12604) => `<ul class="actions"><li id="action-endorse-1704-${modId}"><a class="btn inline-flex show-btn-icon endorse-mod" id="real-endorse-${modId}" title="Number of endorsements" aria-label="Endorse (510.7k endorsements)" data-mod-id="${modId}" data-game-id="1704" data-positive="${positive}" tabindex="0"><svg class="icon icon-endorse"></svg><span class="flex-label">510.7k</span></a></li><li><a class="btn">Add media</a></li><li><a class="btn">Track</a></li></ul>`;
+  const noEndorseText = html => html.replace(/<button aria-label="Endorse" id="nav-endorse">Endorse<\/button>/, "");
   {
-    const r = await landing(pageWith(nexusDl([["Requirements", "x"], ["Permissions and credits", "c"], ["Changelogs", "v"]], "tap")));
-    await check("real Nexus layout without a Donations section: says the mod lists no donations", () => { assert(/doesn't list donations/.test(r.notice), r.notice); });
+    const r = await landing(noEndorseText(pageWith(realEndorse("0", 999) + realEndorse("1") + nexusDl([["Requirements", "x"], ["Permissions and credits", "c"], ["Changelogs", "v"]], "tap"))));
+    await check("real Nexus layout without Donations: highlights this mod's count-only Endorse button (by mod ID), never clicks it", () => {
+      assert(/doesn't list donations/.test(r.notice) && /Endorsing it \(highlighted\)/.test(r.notice), r.notice);
+      assert.deepStrictEqual(r.lit, ["real-endorse-12604"]); assert.deepStrictEqual(r.nav, []);
+    });
+  }
+  {
+    const r = await landing(noEndorseText(pageWith(realEndorse("0") + nexusDl([["Permissions and credits", "c"]], "tap"))));
+    await check("real Endorse button with data-positive=0 (already endorsed): thanks instead of asking", () => { assert(/already endorsed/.test(r.notice), r.notice); assert.deepStrictEqual(r.lit, ["real-endorse-12604"]); });
   }
   {
     const r = await landing(pageWith(perms + accordion("Donations", true, donationsBody)));
@@ -424,7 +434,7 @@ async function openFiles(page) {
 
   await check("script size and version", () => {
     const b = Buffer.byteLength(source); assert(b < 1_200_000, String(b));
-    assert(/@version\s+3\.0\.4\b/.test(source)); console.log("     size: " + b.toLocaleString() + " bytes");
+    assert(/@version\s+3\.0\.4\.1\b/.test(source)); console.log("     size: " + b.toLocaleString() + " bytes");
   });
   await browser.close();
   console.log(`support (browser): ${passed} passed, ${failed} failed`); process.exit(failed ? 1 : 0);
