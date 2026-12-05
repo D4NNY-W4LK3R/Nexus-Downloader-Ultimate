@@ -93,7 +93,7 @@ async function openFiles(page) {
     assert.strictEqual(r.totalMods, 4); assert.strictEqual(r.unknownMods, 1); assert.strictEqual(r.creators.length, 2);
     assert.strictEqual(r.creators[0].memberId, 501); assert.strictEqual(r.creators[0].mods.length, 2, "two files of mod 101 count as one mod");
     assert.strictEqual(r.creators[0].profileUrl, "https://www.nexusmods.com/users/501");
-    assert.deepStrictEqual(r.creators[0].mods.map(m => m.url), ["https://www.nexusmods.com/skyrimspecialedition/mods/101", "https://www.nexusmods.com/skyrimspecialedition/mods/102"]);
+    assert.deepStrictEqual(r.creators[0].mods.map(m => m.url), ["https://www.nexusmods.com/skyrimspecialedition/mods/101#ndu-support", "https://www.nexusmods.com/skyrimspecialedition/mods/102#ndu-support"]);
     assert.strictEqual(r.creators[1].memberId, 777, "same display name, different member: kept apart");
   });
   await check("groupModCreators: empty and malformed input is safe", async () => {
@@ -160,12 +160,25 @@ async function openFiles(page) {
   for (const theme of ["cyberpunk", "artdeco", "brutal", "solarpunk"]) {
     const B = await openNdu(browser, { theme, store: theme === "cyberpunk" ? store : new Map() });
     await openFiles(B.page);
-    const closed = await ui(B.page, () => ({ summary: q("#filesSupport summary")?.textContent, open: q("#filesSupport").open, items: qa("#filesSupport li").length }));
-    await check(`${theme}: panel starts closed, names 2 creators, builds no list while closed`, () => {
-      assert.strictEqual(closed.summary, "♥ Support the 2 creators behind this collection"); assert.strictEqual(closed.open, false); assert.strictEqual(closed.items, 0);
+    const first = await ui(B.page, () => ({ summary: q("#filesSupport summary")?.textContent, open: q("#filesSupport").open, items: qa("#filesSupport li").length }));
+    await check(`${theme}: panel starts open the first time, heading names the creators with their mod counts`, () => {
+      assert.strictEqual(first.summary, "♥ Support the 2 creators behind this collection: Alice (2 mods), Bob <b> (1)"); assert.strictEqual(first.open, true); assert.strictEqual(first.items, 2);
     });
-    await ui(B.page, () => { q("#filesSupport summary").click(); });
-    await B.page.waitForFunction(() => globalThis.NDU3.app.ui.shadow.querySelectorAll("#filesSupport li").length > 0, null, { timeout: 5000 });
+    // Measured on the real rendered page: Support colour vs the backgrounds it sits on, and vs the theme's accent.
+    const colours = await ui(B.page, () => {
+      const rgb = s => (s.match(/[\d.]+/g) || []).slice(0, 3).map(Number).map(v => v > 1 ? v / 255 : v);
+      const L = s => { const c = rgb(s).map(x => x <= 0.04045 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4); return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]; };
+      const ratio = (a, b) => { const [x, y] = [L(a), L(b)].sort((m, n) => n - m); return (x + 0.05) / (y + 0.05); };
+      const root = getComputedStyle(q(".shell")), v = n => root.getPropertyValue(n).trim();
+      const hex = h => `rgb(${parseInt(h.slice(1, 3), 16)},${parseInt(h.slice(3, 5), 16)},${parseInt(h.slice(5, 7), 16)})`;
+      const btn = q("[data-files-support]"), sum = q("#filesSupport summary");
+      return { button: getComputedStyle(btn).color, buttonBorder: getComputedStyle(btn).borderTopColor, summary: getComputedStyle(sum).color, support: v("--support"),
+        worst: Math.min(...["--panel", "--panel2", "--bg"].map(n => ratio(getComputedStyle(btn).color, hex(v(n))))), accentIsDifferent: v("--support").toLowerCase() !== v("--accent").toLowerCase() };
+    });
+    await check(`${theme}: Support button and heading use the theme's Support colour, readable (>= 4.5:1) on every panel colour`, () => {
+      assert.strictEqual(colours.button, colours.summary); assert.strictEqual(colours.button, colours.buttonBorder);
+      assert(colours.worst >= 4.5, JSON.stringify(colours)); assert(colours.accentIsDifferent);
+    });
     const opened = await ui(B.page, () => ({ open: q("#filesSupport").open, rows: qa("#filesSupport li").map(li => ({ text: li.textContent, links: [...li.querySelectorAll("a")].map(a => [a.textContent, a.href, a.target, a.rel]) })), html: q("#filesSupport").innerHTML, hints: qa("#filesSupport .files-req-hint").map(p => p.textContent) }));
     await check(`${theme}: open panel lists Alice (2 mods) then Bob, links to member profiles and mod pages, names escaped`, () => {
       assert.strictEqual(opened.open, true); assert.strictEqual(opened.rows.length, 2);
@@ -182,23 +195,24 @@ async function openFiles(page) {
       assert(/Donation Points/.test(nexus[0][3]) && /speed cap/.test(nexus[0][3]), nexus[0][3]);
     });
     const links = await ui(B.page, () => qa("[data-files-support]").map(a => [a.dataset.filesSupport, a.href, a.target, a.getAttribute("rel"), a.title]));
-    await check(`${theme}: every file row has a Support link to its own mod page (new tab, no referrer), naming the uploader when known`, () => {
+    await check(`${theme}: every file row has a Support link to its own mod page's Donations landing (new tab, no referrer), naming the uploader when known`, () => {
       assert.strictEqual(links.length, 5, JSON.stringify(links));
-      for (const [key, href, target, rel] of links) { const modId = key.split(":")[1]; assert.strictEqual(href, `https://www.nexusmods.com/skyrimspecialedition/mods/${modId}`); assert.strictEqual(target, "_blank"); assert.strictEqual(rel, "noopener noreferrer"); }
-      assert(links.find(l => l[1].endsWith("/101"))[4].includes("by Alice")); assert(!links.find(l => l[1].endsWith("/104"))[4].includes(" by "));
+      for (const [key, href, target, rel] of links) { const modId = key.split(":")[1]; assert.strictEqual(href, `https://www.nexusmods.com/skyrimspecialedition/mods/${modId}#ndu-support`); assert.strictEqual(target, "_blank"); assert.strictEqual(rel, "noopener noreferrer"); }
+      assert(links.find(l => l[1].endsWith("/101#ndu-support"))[4].includes("by Alice")); assert(!links.find(l => l[1].endsWith("/104#ndu-support"))[4].includes(" by "));
     });
     // A requirements redraw must keep the panel open.
     await ui(B.page, () => { ui.renderFiles(); });
     const still = await ui(B.page, () => [q("#filesSupport").open, qa("#filesSupport li").length]);
-    await check(`${theme}: panel stays open across redraws; closing it drops the list`, async () => {
+    await check(`${theme}: panel stays open across redraws; closing it drops the list and is remembered for this collection`, async () => {
       assert.deepStrictEqual(still, [true, 2]);
       await ui(B.page, () => { q("#filesSupport summary").click(); });
-      await B.page.waitForTimeout(100);
+      await B.page.waitForTimeout(150);
       await ui(B.page, () => { ui.renderFiles(); });
-      assert.deepStrictEqual(await ui(B.page, () => [q("#filesSupport").open, qa("#filesSupport li").length]), [false, 0]);
+      assert.deepStrictEqual(await ui(B.page, () => [q("#filesSupport").open, qa("#filesSupport li").length, ui.s.settings.supportPanelClosedFor]), [false, 0, ["test"]]);
     });
     await ui(B.page, () => { q("#filesSupport summary").click(); });
     await B.page.waitForTimeout(150);
+    await check(`${theme}: reopening it is remembered too`, async () => assert.deepStrictEqual(await ui(B.page, () => [q("#filesSupport").open, ui.s.settings.supportPanelClosedFor]), [true, []]));
     await B.page.screenshot({ path: path.join(OUT, `support_files_${theme}.png`) });
     const overflow = await ui(B.page, () => { const r = q("#filesSupport").getBoundingClientRect(), c = q("#content").getBoundingClientRect(); return [r.left >= c.left - 1, r.right <= c.right + 1, r.height]; });
     await check(`${theme}: panel fits inside the content area; no page errors`, () => { assert(overflow[0] && overflow[1], JSON.stringify(overflow)); assert.deepStrictEqual(B.errors, []); });
@@ -211,7 +225,7 @@ async function openFiles(page) {
   await openFiles(C.page);
   const cached = await ui(C.page, () => q("#filesSupport summary").textContent);
   await check("credits are cached with requirements: after reload, panel names 2 creators and NDU asks only about the mod Nexus did not return", () => {
-    assert.strictEqual(cached, "♥ Support the 2 creators behind this collection");
+    assert.strictEqual(cached, "♥ Support the 2 creators behind this collection: Alice (2 mods), Bob <b> (1)");
     // Only the mod Nexus did not return is asked about again (unavailable answers are never cached, as before).
     assert.deepStrictEqual(C.api.requests.map(r => r.ids), [[104]], JSON.stringify(C.api.requests));
     const rec = JSON.parse(store.get("ndu3:requirements-v3")).records.find(r => r.key === "skyrimspecialedition:101");
@@ -224,7 +238,7 @@ async function openFiles(page) {
     const D = await openNdu(browser, { store, seed: true });
     await openFiles(D.page);
     const t = await ui(D.page, () => q("#filesSupport summary").textContent);
-    assert.strictEqual(t, "♥ Support the 1 creator behind this collection"); assert.deepStrictEqual(D.errors, []);
+    assert.strictEqual(t, "♥ Support Alice, who made 2 mods here"); assert.deepStrictEqual(D.errors, []);
     await D.context.close();
   });
   await C.context.close();
@@ -272,7 +286,7 @@ async function openFiles(page) {
     assert.strictEqual((await show({ ...base, kind: "complete", creators: 2 })).hidden, false);
   });
   await check("“See creators” opens the Files page with the creators panel open", async () => {
-    await ui(F.page, () => { ui.close(); ui.showCompletionNotice({ title: "Run Complete", detail: "x", kind: "complete", creators: 2 }); q("#nduSupportShow").click(); });
+    await ui(F.page, () => { ui.s.settings.supportPanelClosedFor = ["test"]; ui.close(); ui.showCompletionNotice({ title: "Run Complete", detail: "x", kind: "complete", creators: 2 }); q("#nduSupportShow").click(); });
     await openFiles(F.page);
     await F.page.waitForFunction(() => globalThis.NDU3.app.ui.shadow.querySelectorAll("#filesSupport li").length === 2, null, { timeout: 5000 });
     assert.deepStrictEqual(await ui(F.page, () => [ui.activeTab, q("#filesSupport").open, q("#nduCompletionNotice").hidden]), ["files", true, true]);
@@ -283,7 +297,6 @@ async function openFiles(page) {
   // ---------- Premium line hidden for an uncapped account ----------
   const P = await openNdu(browser, { store: new Map([["ndu3:measured-speed", JSON.stringify({ schema: 1, speedBps: 9000000, at: Date.now(), accountCheck: "uncapped", source: "speed-check", samples: 0 })]]) });
   await openFiles(P.page);
-  await ui(P.page, () => q("#filesSupport summary").click());
   await P.page.waitForFunction(() => globalThis.NDU3.app.ui.shadow.querySelectorAll("#filesSupport li").length > 0, null, { timeout: 5000 });
   const pFiles = await ui(P.page, () => qa("[data-support-nexus]").length);
   await ui(P.page, () => ui.open("settings"));
@@ -296,7 +309,92 @@ async function openFiles(page) {
   await Q.page.screenshot({ path: path.join(OUT, "support_settings.png") });
   await Q.context.close();
 
+  // ---------- On the mod page: Support lands on Donations, or Endorse when there is none ----------
+  const MOD = "https://www.nexusmods.com/skyrimspecialedition/mods/12604";
+  const pageWith = (inner, { lateMs = 0 } = {}) => `<!doctype html><title>SkyUI</title><nav><button>Donations</button></nav><main id="mainContent"><button aria-label="Endorse" id="nav-endorse">Endorse</button>${lateMs ? `<div id="late"></div><script>setTimeout(()=>{document.getElementById('late').outerHTML=${JSON.stringify(inner)}},${lateMs})</script>` : inner}</main>`;
+  const accordion = (title, open, body, attr = true) => `<div class="acc"><button class="acc-head" ${attr ? `aria-expanded="${open}"` : ""} onclick="const b=this.parentElement.querySelector('.acc-body');b.hidden=!b.hidden;${attr ? "this.setAttribute('aria-expanded',String(!b.hidden))" : ""};window.__clicks=(window.__clicks||0)+1"><span>${title}</span></button><div class="acc-body" ${open ? "" : "hidden"}>${open ? body : ""}</div></div>`;
+  const donationsBody = `<p>Straight donations accepted</p><a href="https://www.paypal.com/donate" id="donate">Donate</a>`;
+  async function landing(html, { hash = "#ndu-support", path = "/skyrimspecialedition/mods/12604", wait = 4000 } = {}) {
+    const context = await browser.newContext({ viewport: { width: 1300, height: 900 } });
+    const store = new Map([["ndu3:preferences", JSON.stringify({ schema: 3, settings: { worldChosen: true, theme: "cyberpunk" } })]]);
+    await context.exposeBinding("__gm", async (_s, op, k, v) => op === "get" ? (store.has(k) ? JSON.parse(store.get(k)) : v) : op === "list" ? [...store.keys()] : op === "set" ? void store.set(k, JSON.stringify(v)) : void store.delete(k));
+    await context.addInitScript(() => { window.GM = { getValue: (k, d) => window.__gm("get", k, d), setValue: (k, v) => window.__gm("set", k, v), deleteValue: k => window.__gm("del", k), listValues: () => window.__gm("list"), addValueChangeListener: () => 1 }; window.GM_info = { scriptHandler: "Tampermonkey" }; window.GM_registerMenuCommand = () => 1; window.GM_notification = () => {}; window.GM_xmlhttpRequest = d => { setTimeout(() => d.onerror?.({}), 0); return { abort() {} }; };
+      window.__nav = []; document.addEventListener("click", e => { const a = e.target.closest?.("a"); if (a) { window.__nav.push(a.id || a.href); e.preventDefault(); } }, true); });
+    const url = "https://www.nexusmods.com" + path;
+    await context.route("**/*", r => { const u = r.request().url().split("#")[0]; if (u === url) return r.fulfill({ contentType: "text/html", body: html }); if (u.startsWith("https://api-router.nexusmods.com/graphql")) return r.fulfill({ contentType: "application/json", body: '{"data":{}}' }); return r.abort(); });
+    const page = await context.newPage(); const errors = []; page.on("pageerror", e => errors.push(String(e)));
+    await page.goto(url + hash);
+    await page.addScriptTag({ content: source });
+    await page.waitForTimeout(wait);
+    const r = await page.evaluate(() => ({ lit: [...document.querySelectorAll(".ndu-support-spotlight")].map(e => e.id || e.className.replace(" ndu-support-spotlight", "")), notice: document.querySelector("#ndu-support-notice")?.textContent || "", clicks: window.__clicks || 0, nav: window.__nav, bodyShown: [...document.querySelectorAll(".acc-body")].map(b => !b.hidden), color: document.querySelector(".ndu-support-spotlight")?.style.getPropertyValue("--ndu-support-color") || "" }));
+    await context.close(); return { ...r, errors };
+  }
+  const perms = accordion("Permissions and credits", false, "<p>Credits</p>");
+  {
+    const r = await landing(pageWith(accordion("Requirements", false, "x") + perms + accordion("Donations", false, donationsBody)));
+    await check("mod page, Donations closed: NDU expands it once, highlights it, never clicks Donate or Endorse", () => {
+      assert.strictEqual(r.clicks, 1); assert.deepStrictEqual(r.lit, ["acc"]); assert.deepStrictEqual(r.bodyShown, [false, false, true]);
+      assert.deepStrictEqual(r.nav, []); assert(/donation options/.test(r.notice), r.notice); assert.strictEqual(r.color, "#ffa6dc"); assert.deepStrictEqual(r.errors, []);
+    });
+  }
+  {
+    const r = await landing(pageWith(perms + accordion("Donations", true, donationsBody)));
+    await check("mod page, Donations already open: no click, just highlighted", () => { assert.strictEqual(r.clicks, 0); assert.deepStrictEqual(r.lit, ["acc"]); assert.deepStrictEqual(r.bodyShown, [false, true]); });
+  }
+  {
+    const r = await landing(pageWith(perms + accordion("Donations", false, donationsBody, false)));
+    await check("mod page, Donations with no open/closed marker and nothing shown: clicked once, not toggled back", () => { assert.strictEqual(r.clicks, 1); assert.deepStrictEqual(r.bodyShown, [false, true]); assert.deepStrictEqual(r.lit, ["acc"]); });
+  }
+  {
+    const r = await landing(pageWith(perms + `<details id="det"><summary>Donations</summary>${donationsBody}</details>`));
+    await check("mod page, Donations as a <details> section: opened and highlighted", () => { assert.deepStrictEqual(r.lit, ["det"]); assert.deepStrictEqual(r.errors, []); });
+  }
+  {
+    const r = await landing(pageWith(perms + accordion("Donations", false, donationsBody), { lateMs: 1200 }), { wait: 5000 });
+    await check("mod page that renders its sections late: still found once they appear", () => { assert.deepStrictEqual(r.lit, ["acc"]); assert.strictEqual(r.clicks, 1); });
+  }
+  {
+    const r = await landing(pageWith(accordion("Requirements", false, "x") + perms));
+    await check("mod page with no Donations section: Endorse is highlighted (not clicked) and the notice says endorsing is free", () => {
+      assert.deepStrictEqual(r.lit, ["nav-endorse"]); assert.deepStrictEqual(r.nav, []); assert.strictEqual(r.clicks, 0);
+      assert(/doesn't list donations/.test(r.notice) && /free/.test(r.notice), r.notice);
+    });
+  }
+  {
+    const r = await landing(pageWith(perms).replace('aria-label="Endorse" id="nav-endorse">Endorse', 'aria-label="Endorsed" id="nav-endorse">Endorsed'));
+    await check("no Donations and already endorsed: thanks instead of asking", () => { assert.deepStrictEqual(r.lit, ["nav-endorse"]); assert(/already endorsed/.test(r.notice), r.notice); });
+  }
+  {
+    const r = await landing(pageWith(perms).replace(/<button aria-label="Endorse"[^]*?<\/button>/, ""));
+    await check("no Donations, no Endorse control (signed out): notice only, nothing highlighted", () => { assert.deepStrictEqual(r.lit, []); assert(/doesn't list donations/.test(r.notice), r.notice); });
+  }
+  {
+    const r = await landing(pageWith("<p>loading…</p>"), { wait: 3000 });
+    await check("page not finished (no Permissions heading yet): NDU does not claim there are no donations", () => { assert.deepStrictEqual(r.lit, []); assert.strictEqual(r.notice, ""); });
+  }
+  {
+    const r = await landing(pageWith(perms + accordion("Donations", false, donationsBody)), { hash: "" });
+    await check("ordinary visit (no #ndu-support): NDU touches nothing", () => { assert.strictEqual(r.clicks, 0); assert.deepStrictEqual(r.lit, []); assert.strictEqual(r.notice, ""); });
+  }
+  {
+    const r = await landing(pageWith(perms + accordion("Donations", false, donationsBody)), { path: "/games/skyrimspecialedition/mods/12604" });
+    await check("new /games/<game>/mods/<id> address works too", () => { assert.deepStrictEqual(r.lit, ["acc"]); });
+  }
+  await check("parseSupportIntent accepts only mod pages with exactly #ndu-support", async () => {
+    const r = await (async () => { const B2 = await openNdu(browser, { seed: false }); const v = await B2.page.evaluate(() => { const api = globalThis.NDU3.api; return [
+      api.parseSupportIntent({ pathname: "/skyrimspecialedition/mods/12604", hash: "#ndu-support" }), api.parseSupportIntent({ pathname: "/skyrimspecialedition/mods/12604", hash: "#ndu-supportx" }),
+      api.parseSupportIntent({ pathname: "/skyrimspecialedition/collections/abc", hash: "#ndu-support" }), api.parseSupportIntent({ pathname: "/skyrimspecialedition/mods/0", hash: "#ndu-support" }),
+      api.supportPageUrl({ key: { gameDomain: "skyrimspecialedition", modId: 5, fileId: 9 } })]; }); await B2.context.close(); return v; })();
+    assert.deepStrictEqual(r, [{ gameDomain: "skyrimspecialedition", modId: 12604 }, null, null, null, "https://www.nexusmods.com/skyrimspecialedition/mods/5#ndu-support"]);
+  });
+
   // ---------- settings migration ----------
+  {
+    const st = new Map([["ndu3:preferences", JSON.stringify({ schema: 3, settings: { worldChosen: true, theme: "cyberpunk", supportPanelClosedFor: ["a", 5, null, "a", "x".repeat(300), "b"] } })]]);
+    const G = await openNdu(browser, { store: st, seed: false });
+    await check("closed-panel list is cleaned on load (strings only, no duplicates, sane length)", async () => assert.deepStrictEqual(await ui(G.page, () => ui.s.settings.supportPanelClosedFor), ["a", "b"]));
+    await G.context.close();
+  }
   for (const [label, saved, want] of [["missing", undefined, true], ["junk", "yes", true], ["false kept", false, true === false]]) {
     const st = new Map([["ndu3:preferences", JSON.stringify({ schema: 3, settings: { worldChosen: true, theme: "cyberpunk", ...(saved === undefined ? {} : { supportReminder: saved }) } })]]);
     const G = await openNdu(browser, { store: st, seed: false });

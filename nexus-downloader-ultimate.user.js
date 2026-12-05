@@ -586,6 +586,117 @@ html[data-ndu-guide-intent] ::target-text { background:transparent!important; co
         return { refreshTheme: paint, refresh: schedule };
     }
     NDU3.mountExactFileSpotlight = mountExactFileSpotlight;
+    // 3.0.4: "Support" opens <mod page>#ndu-support. On that page NDU opens the Donations section and highlights it. When the mod has
+    // none, it highlights Endorse instead. NDU only expands the section; it never clicks Donate or Endorse and reads no author text.
+    NDU3.SUPPORT_HASH = "#ndu-support";
+    NDU3.supportPageUrl = file => { const page = NDU3.nexusModPageUrl(file); return page ? page + NDU3.SUPPORT_HASH : ""; };
+    function parseSupportIntent(locationLike) {
+        if (String(locationLike?.hash || "") !== NDU3.SUPPORT_HASH) return null;
+        const m = /^\/(?:games\/)?([a-z0-9_-]+)\/mods\/([1-9]\d*)\/?$/i.exec(String(locationLike?.pathname || ""));
+        return m ? { gameDomain: m[1].toLowerCase(), modId: Number(m[2]) } : null;
+    }
+    NDU3.parseSupportIntent = parseSupportIntent;
+    const SUPPORT_SKIP = 'nav,footer,header,aside,[role="navigation"],#ndu3-host,#ndu3-root,#ndu-support-notice';
+    function supportOwnLabel(node) {
+        const direct = Array.from(node.childNodes || []).filter(c => c.nodeType === 3).map(c => c.nodeValue || "").join("");
+        return normalizeGuideHeading(direct || (node.children?.length ? (node.getAttribute?.("aria-label") || "") : node.textContent));
+    }
+    /** The Donations accordion: { toggle, item, expanded } or null. Matches the heading's own text exactly ("Donations"). */
+    function locateDonationsSection(doc) {
+        if (!doc?.querySelectorAll) return null;
+        const nodes = Array.from(doc.querySelectorAll('h2,h3,h4,h5,button,summary,[role="button"],[aria-expanded],span,div,p,strong,b')).slice(0, 15000);
+        for (const node of nodes) {
+            if (supportOwnLabel(node) !== "donations" || node.closest?.(SUPPORT_SKIP)) continue;
+            const toggle = node.closest('summary,button,[role="button"],[aria-expanded]') || node;
+            const details = toggle.closest("details");
+            const item = details || toggle.parentElement || toggle;
+            const aria = toggle.getAttribute?.("aria-expanded");
+            const expanded = details ? details.open : aria === "true" ? true : aria === "false" ? false : null;
+            return { toggle, item, expanded };
+        }
+        return null;
+    }
+    NDU3.locateDonationsSection = locateDonationsSection;
+    /** True only when the page is complete and shows "Permissions and credits" but no Donations heading: the mod lists no donations. */
+    function donationsAbsent(doc) {
+        if (!doc?.querySelectorAll || doc.readyState !== "complete" || locateDonationsSection(doc)) return false;
+        return Array.from(doc.querySelectorAll('h2,h3,h4,h5,button,summary,[role="button"],span,div,p,strong,b')).slice(0, 15000)
+            .some(n => supportOwnLabel(n) === "permissions and credits" && !n.closest?.(SUPPORT_SKIP));
+    }
+    NDU3.donationsAbsent = donationsAbsent;
+    /** The page's Endorse control: { el, endorsed } or null. */
+    function locateEndorseControl(doc) {
+        if (!doc?.querySelectorAll) return null;
+        for (const el of Array.from(doc.querySelectorAll('button,a,[role="button"]')).slice(0, 5000)) {
+            if (el.closest?.(SUPPORT_SKIP)) continue;
+            const label = normalizeGuideHeading(el.getAttribute("aria-label") || el.textContent || "");
+            if (/^(un)?endorsed?\b/.test(label) || /^endorsed?\b/.test(label)) return { el, endorsed: /^endorsed\b|^unendorse/.test(label) };
+        }
+        return null;
+    }
+    NDU3.locateEndorseControl = locateEndorseControl;
+    function mountSupportSpotlight(ui) {
+        if (!ui?.appRoot) return null;
+        const css = document.createElement("style");
+        css.id = "ndu-support-spotlight-css";
+        css.textContent = `
+.ndu-support-spotlight { position:relative; z-index:2; outline:3px solid var(--ndu-support-color,#ffa6dc) !important; outline-offset:3px; border-radius:4px; box-shadow:0 0 0 1px var(--ndu-support-color,#ffa6dc),0 0 14px var(--ndu-support-color,#ffa6dc) !important; scroll-margin-top:140px; }
+#ndu-support-notice { position:fixed; z-index:2147483600; top:84px; right:20px; max-width:min(420px,calc(100vw - 40px)); padding:12px 38px 12px 16px; background:#101922; color:#fff; border:2px solid var(--ndu-support-color,#ffa6dc); border-radius:6px; box-shadow:0 0 17px var(--ndu-support-color,#ffa6dc); font:13px/1.5 system-ui,sans-serif; }
+#ndu-support-notice button { position:absolute; top:6px; right:8px; background:none; border:0; color:#fff; font:18px/1 system-ui,sans-serif; cursor:pointer; padding:4px; }
+`;
+        (document.head || document.documentElement).append(css);
+        let observer = null, pending = 0, poll = 0, giveUp = 0, absentSince = 0, done = false, expandedOnce = false, highlighted = null, notice = null, activeKey = "";
+        const color = () => getComputedStyle(ui.appRoot).getPropertyValue("--support").trim() || "#ffa6dc";
+        const say = text => {
+            notice?.remove();
+            notice = document.createElement("div");
+            notice.id = "ndu-support-notice"; notice.setAttribute("role", "status");
+            notice.style.setProperty("--ndu-support-color", color());
+            const close = document.createElement("button"); close.type = "button"; close.textContent = "×"; close.setAttribute("aria-label", "Close");
+            close.addEventListener("click", () => { notice?.remove(); notice = null; });
+            notice.append(document.createTextNode(text), close);
+            document.body.append(notice);
+        };
+        const light = el => {
+            highlighted?.classList.remove("ndu-support-spotlight");
+            highlighted = el; el.classList.add("ndu-support-spotlight"); el.style.setProperty("--ndu-support-color", color());
+            requestAnimationFrame(() => { if (el.isConnected) el.scrollIntoView({ behavior: "smooth", block: "center" }); });
+        };
+        const stop = () => { observer?.disconnect(); observer = null; clearInterval(poll); poll = 0; clearTimeout(giveUp); giveUp = 0; };
+        const reset = () => { stop(); done = false; expandedOnce = false; absentSince = 0; highlighted?.classList.remove("ndu-support-spotlight"); highlighted = null; notice?.remove(); notice = null; };
+        const update = () => {
+            const intent = parseSupportIntent(window.location);
+            const key = intent ? `${intent.gameDomain}:${intent.modId}` : "";
+            if (key !== activeKey) { reset(); activeKey = key; }
+            if (!intent || done) return;
+            if (!observer) { observer = new MutationObserver(schedule); observer.observe(document.body || document.documentElement, { childList: true, subtree: true }); }
+            if (!poll) poll = setInterval(schedule, 700);
+            if (!giveUp) giveUp = setTimeout(() => { if (done) return; done = true; stop(); say("NDU couldn't find this mod's Donations section. You can still endorse the mod on this page; endorsing is free."); }, 15000);
+            const found = locateDonationsSection(document);
+            if (found) {
+                // Expand once if it is closed (or its state is unknown and nothing inside it is shown yet). Never click Donate.
+                const shown = (found.item.textContent || "").replace(/\s+/g, " ").trim().length > "donations".length + 3;
+                if (!expandedOnce && (found.expanded === false || (found.expanded === null && !shown))) { expandedOnce = true; found.toggle.click(); schedule(); return; }
+                done = true; stop(); light(found.item);
+                say("NDU: here are this mod's donation options. Any donation happens on Nexus; NDU never handles payments.");
+                return;
+            }
+            if (donationsAbsent(document)) {
+                if (!absentSince) absentSince = Date.now();
+                if (Date.now() - absentSince < 1500) return;   // two looks, 1.5 s apart, before saying there is none
+                done = true; stop();
+                const endorse = locateEndorseControl(document);
+                if (endorse && !endorse.endorsed) { light(endorse.el); say("NDU: this mod doesn't list donations. Endorsing it (highlighted) is free and shows the creator their work is valued."); }
+                else if (endorse) { light(endorse.el); say("NDU: this mod doesn't list donations, and you've already endorsed it. Thank you!"); }
+                else say("NDU: this mod doesn't list donations. Endorsing it on this page is free and shows the creator their work is valued.");
+            } else absentSince = 0;
+        };
+        function schedule() { if (pending) return; pending = setTimeout(() => { pending = 0; update(); }, 120); }
+        for (const name of ["ndu3-route", "popstate", "hashchange", "pageshow", "load"]) window.addEventListener(name, schedule);
+        update();
+        return { refresh: schedule };
+    }
+    NDU3.mountSupportSpotlight = mountSupportSpotlight;
     function normalizeTimestamp(value) {
         if (typeof value === "number" && Number.isFinite(value))
             return value > 0 ? value : 0;
@@ -5124,7 +5235,7 @@ var NDU3;
             if (!credit) { unknown.add(modKey); continue; }
             if (!byMember.has(credit.memberId)) byMember.set(credit.memberId, { memberId: credit.memberId, name: credit.name,
                 profileUrl: `https://www.nexusmods.com/users/${credit.memberId}`, mods: [] });
-            byMember.get(credit.memberId).mods.push({ name: String(f.modName || `Mod ${f.key.modId}`), url: NDU3.nexusModPageUrl(f) });
+            byMember.get(credit.memberId).mods.push({ name: String(f.modName || `Mod ${f.key.modId}`), url: NDU3.supportPageUrl(f) });
         }
         const creators = [...byMember.values()].sort((a, b) => b.mods.length - a.mods.length || a.name.localeCompare(b.name, 'en', { sensitivity: 'base' }) || a.memberId - b.memberId);
         for (const c of creators) c.mods.sort((a, b) => a.name.localeCompare(b.name, 'en', { sensitivity: 'base' }));
@@ -9984,13 +10095,14 @@ ${T("solarpunk")} .ndu-vb-count{color:var(--ndu-ok);background:var(--ndu-bg);bor
 .files-req-missing>summary{cursor:pointer;color:#ff8a8a;font:600 1em/1.4 var(--control)}
 .files-req-missing ul{margin:6px 0 4px;padding-left:18px;display:grid;gap:4px;max-height:220px;overflow-y:auto;overscroll-behavior:contain}
 .files-req-missing a{color:var(--accent)}
-.files-support-summary{margin:0 0 8px;padding:8px 12px;border:1px solid var(--border);border-radius:var(--radius);background:var(--panel2);font:.82em/1.45 var(--body);color:var(--text)}
-.files-support-summary>summary{cursor:pointer;color:var(--accent);font:600 1em/1.4 var(--control)}
+.shell{--support:#ffa6dc}.shell[data-theme=cyberpunk]{--support:#ffa6dc}.shell[data-theme=artdeco]{--support:#f4b3cf}.shell[data-theme=brutal]{--support:#ffadd8}.shell[data-theme=solarpunk]{--support:#ffbde0}
+.files-support-summary{border-left:4px solid var(--support)!important;margin:0 0 8px;padding:8px 12px;border:1px solid var(--border);border-radius:var(--radius);background:var(--panel2);font:.82em/1.45 var(--body);color:var(--text)}
+.files-support-summary>summary{cursor:pointer;color:var(--support);font:600 1em/1.4 var(--control);overflow-wrap:anywhere}
 .files-support-summary ul{margin:6px 0 4px;padding-left:18px;display:grid;gap:4px;max-height:260px;overflow-y:auto;overscroll-behavior:contain}
 .files-support-summary a{color:var(--accent)}
 .files-support-summary .files-support-creator{font-weight:600}
-.files-support{display:inline-flex;align-items:center;justify-content:center;font-family:var(--control);white-space:nowrap;text-decoration:none}
-.files-support:focus-visible,.files-support-summary a:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.files-support{display:inline-flex;align-items:center;justify-content:center;gap:5px;font-family:var(--control);white-space:nowrap;text-decoration:none;color:var(--support)!important;border-color:var(--support)!important}
+.files-support:focus-visible,.files-support-summary a:focus-visible{outline:2px solid var(--support);outline-offset:2px}
 .completion-notice .completion-support{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;padding-top:8px;border-top:1px solid var(--border);color:var(--muted)}
 .completion-notice .completion-support[hidden]{display:none}
 .settings-check{display:flex;gap:8px;align-items:center;cursor:pointer}
@@ -10196,7 +10308,8 @@ ${NDU3.themeStyles()}
             this.shadow.querySelector("#nduCompletionDismiss")?.addEventListener("click", () => this.dismissCompletionNotice());
             this.shadow.querySelector("#nduSupportShow")?.addEventListener("click", () => {
                 this.dismissCompletionNotice();
-                this.supportPanelOpen = true;
+                const id = this.activeCollection()?.id;
+                if (id) this.s.settings.supportPanelClosedFor = (this.s.settings.supportPanelClosedFor || []).filter(x => x !== id);
                 this.open("files");
             });
             this.shadow.querySelector("#nduSupportMute")?.addEventListener("click", () => {
@@ -11087,9 +11200,11 @@ ${NDU3.themeStyles()}
                 if (!files.length) return "";
                 const g = NDU3.groupModCreators(files, f => this.requirementsReader.get(f)?.credit);
                 const n = value => Number(value).toLocaleString();
-                const open = this.supportPanelOpen === true;
+                const open = !(this.s.settings.supportPanelClosedFor || []).includes(c.id);
                 const known = g.creators.length;
-                const label = known ? `♥ Support the ${n(known)} creator${known === 1 ? "" : "s"} behind this collection` : "♥ Support the creators behind this collection";
+                const top = g.creators.slice(0, 3).map((cr, i) => `${cr.name} (${n(cr.mods.length)}${i === 0 ? ` mod${cr.mods.length === 1 ? "" : "s"}` : ""})`).join(", ");
+                const label = known === 1 ? `♥ Support ${g.creators[0].name}, who made ${n(g.creators[0].mods.length)} mod${g.creators[0].mods.length === 1 ? "" : "s"} here`
+                    : known ? `♥ Support the ${n(known)} creators behind this collection: ${top}${known > 3 ? ", …" : ""}` : "♥ Support the creators behind this collection";
                 let body = "";
                 if (open) {
                     const rows = g.creators.map(cr => {
@@ -11100,7 +11215,7 @@ ${NDU3.themeStyles()}
                     const unknown = g.unknownMods ? `<p class="files-req-hint">${n(g.unknownMods)} of ${n(g.totalMods)} mods: creator not known yet. NDU learns it while checking requirements; each file's Support link always works.</p>` : "";
                     body = `${NDU3.showsPremiumLine(this.s.measuredSpeed) ? NDU3.premiumLineHtml() : ""}${rows ? `<ul>${rows}</ul>` : ""}${unknown}<p class="files-req-hint">Grouped by the account that uploaded each mod. Endorse their mods, or donate where they accept it, from their profile or mod pages on Nexus. NDU never handles payments.</p>`;
                 }
-                return `<details class="files-support-summary" id="filesSupport" ${open ? "open" : ""}><summary>${label}</summary>${body}</details>`;
+                return `<details class="files-support-summary" id="filesSupport" ${open ? "open" : ""}><summary>${esc(label)}</summary>${body}</details>`;
             })();
             const selectedFiles = files.filter(f => this.selected.has(fileKey(f)));
             const selectedBytes = selectedFiles.reduce((n, f) => n + Number(f.sizeBytes || 0), 0);
@@ -11166,8 +11281,12 @@ ${NDU3.themeStyles()}
             toolsMenu?.addEventListener("toggle", () => { this.filesToolsOpen = toolsMenu.open; });
             const supportPanel = this.contentRoot.querySelector("#filesSupport");
             supportPanel?.addEventListener("toggle", () => {
-                if (supportPanel.open === (this.supportPanelOpen === true)) return;
-                this.supportPanelOpen = supportPanel.open;
+                // Open until closed, remembered per collection.
+                const closed = new Set(this.s.settings.supportPanelClosedFor || []);
+                if (supportPanel.open === !closed.has(c.id)) return;
+                if (supportPanel.open) closed.delete(c.id); else closed.add(c.id);
+                this.s.settings.supportPanelClosedFor = [...closed].slice(-200);
+                void this.s.persistPreferences();
                 if (supportPanel.open) this.renderFiles();   // build the list now that it is wanted
             });
             this.contentRoot.querySelector("#deselectExisting")?.addEventListener("click", () => {
@@ -11269,10 +11388,10 @@ ${NDU3.themeStyles()}
                     if (ev?.level === "VERIFIED_HISTORY" && !String(ev.note || "").startsWith("vortex")) return `<span class="files-disk-tag" title="NDU downloaded this file in an earlier run">DOWNLOADED BEFORE</span>`;
                     return "";
                 })()}</span>${reqBlock}<span class="files-item-description">${f.description ? esc(f.description) : "No author description available."}</span><span class="files-item-meta">${flatView ? `${esc(f.modName || `Mod ${f.key.modId}`)} · ` : ""}${flatView ? `Size ${sizeLabel}` : sizeLabel} · Version ${esc(f.version || "unknown")} · ${esc(stamp)}${requirement ? ` · ${esc(requirement)}` : ""}</span></span></div><div class="files-item-actions"><button type="button" class="btn slim" data-files-details="${esc(key)}">Full details</button>${guideUrl ? `<a class="btn slim files-install-guide" data-files-guide="${esc(key)}" href="${esc(guideUrl)}" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" aria-label="Open original installation guidance for ${esc(f.displayName || f.fileName)} in a separate window" title="Find installation instructions on the original Nexus Mods page">Install Guide ↗</a>` : ""}${(() => {
-                    const page = NDU3.nexusModPageUrl(f);
+                    const page = NDU3.supportPageUrl(f);
                     if (!page) return "";
                     const who = req?.credit?.name ? ` by ${req.credit.name}` : "";
-                    return `<a class="btn slim files-support" data-files-support="${esc(key)}" href="${esc(page)}" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" aria-label="Support ${esc(f.modName || "this mod")}${esc(who)}: open its Nexus page in a separate window" title="Open the mod page to endorse it or donate to its creator${esc(who)}">Support ↗</a>`;
+                    return `<a class="btn slim files-support" data-files-support="${esc(key)}" href="${esc(page)}" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" aria-label="Support ${esc(f.modName || "this mod")}${esc(who)}: open its Nexus page in a separate window" title="Open the mod page at its Donations section (or Endorse, when it has none)${esc(who)}"><span aria-hidden="true">♥</span> Support ↗</a>`;
                 })()}<button type="button" class="btn danger slim" data-files-remove="${esc(key)}" aria-label="Remove ${esc(f.displayName || f.fileName)} from this collection">Remove</button></div></div>`;
             };
             const bindEntry = (row, entry) => {
@@ -14461,6 +14580,8 @@ var NDU3;
         settings.fontScale = Math.max(.85, Math.min(1.3, Number(settings.fontScale) || 1));
         // 3.0.4: the one-line creators mention after a complete run; the user can turn it off.
         if (typeof settings.supportReminder !== "boolean") settings.supportReminder = true;
+        settings.supportPanelClosedFor = Array.isArray(settings.supportPanelClosedFor)
+            ? [...new Set(settings.supportPanelClosedFor.filter(x => typeof x === "string" && x.length <= 200))].slice(-200) : [];
         settings.projectionHz = Math.max(1, Math.min(10, Number(settings.projectionHz) || 6));
         if (!["bottom-right", "bottom-left", "top-right", "top-left", "right-center", "left-center", "custom"].includes(settings.vaultPosition))
             settings.vaultPosition = "bottom-right";
@@ -14607,6 +14728,7 @@ var NDU3;
         services.onRunRequested = () => ui.open("run");
         NDU3.mountExactFileSpotlight(ui);
         NDU3.mountInstallationGuideThemeHighlight(ui);
+        try { NDU3.mountSupportSpotlight(ui); } catch (e) { console.warn("NDU support spotlight unavailable", e); }
         const originalSetActive = ui.setActiveCollection.bind(ui);
         ui.setActiveCollection = (idValue) => { activeCollectionId = idValue; services.activeCollectionId = idValue; originalSetActive(idValue); };
         repository.onDomainChange(async () => {
@@ -14709,7 +14831,7 @@ var NDU3;
         ModRequirementsReader: NDU3.ModRequirementsReader, parseModRequirementNames:NDU3.parseModRequirementNames,
         requirementModKey:NDU3.requirementModKey, requirementTarget: NDU3.requirementTarget, requirementPresence: NDU3.requirementPresence, requirementsFromApiNode: NDU3.requirementsFromApiNode,
         lookupModRequirements: NDU3.lookupModRequirements, sanitizeRequirementEntries: NDU3.sanitizeRequirementEntries,
-        groupModCreators: NDU3.groupModCreators, sanitizeModCredit: NDU3.sanitizeModCredit, showsPremiumLine: NDU3.showsPremiumLine, NEXUS_PREMIUM_URL: NDU3.NEXUS_PREMIUM_URL, creditFieldsUsable: () => NDU3.creditFieldsUsable, resetCreditFields: () => { NDU3.creditFieldsUsable = true; }, withRequirementTargets: NDU3.withRequirementTargets,
+        groupModCreators: NDU3.groupModCreators, sanitizeModCredit: NDU3.sanitizeModCredit, showsPremiumLine: NDU3.showsPremiumLine, NEXUS_PREMIUM_URL: NDU3.NEXUS_PREMIUM_URL, parseSupportIntent: NDU3.parseSupportIntent, supportPageUrl: NDU3.supportPageUrl, locateDonationsSection: NDU3.locateDonationsSection, donationsAbsent: NDU3.donationsAbsent, locateEndorseControl: NDU3.locateEndorseControl, creditFieldsUsable: () => NDU3.creditFieldsUsable, resetCreditFields: () => { NDU3.creditFieldsUsable = true; }, withRequirementTargets: NDU3.withRequirementTargets,
         fullCollectionCompletionNotice: NDU3.fullCollectionCompletionNotice, runCompletionNotice: NDU3.runCompletionNotice, buildRunLog: NDU3.buildRunLog,
         parseInstallationGuideThemeIntent: NDU3.parseInstallationGuideThemeIntent, installationGuideUrl: NDU3.installationGuideUrl, isInstallationGuideNavigationUrl: NDU3.isInstallationGuideNavigationUrl,
         parseExactFileSpotlight: NDU3.parseExactFileSpotlight, locateExactNexusFile: NDU3.locateExactNexusFile, locateInstallationGuideHeading: NDU3.locateInstallationGuideHeading, nexusModPageUrl: NDU3.nexusModPageUrl, nexusFilePageUrl: NDU3.nexusFilePageUrl,
