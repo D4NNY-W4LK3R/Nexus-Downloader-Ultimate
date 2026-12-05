@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Nexus Downloader Ultimate
 // @namespace    NexusDownloaderUltimate
-// @version      3.0.3
+// @version      3.0.4
 // @homepageURL  https://github.com/D4NNY-W4LK3R/nexus-downloader-ultimate
 // @supportURL   https://github.com/D4NNY-W4LK3R/nexus-downloader-ultimate/issues
 // @description  Tired of opening every Nexus Mods page just to download files one by one? Want to download multiple mods without creating an official Nexus collection? Nexus Downloader Ultimate makes it easier. Choose the exact mod files you want, organize them into your own collections, and download them together in just a few clicks!
@@ -68,7 +68,7 @@ var NDU3;
 (function (NDU3) {
     NDU3.IDENTITY = Object.freeze({
         "name": "Nexus Downloader Ultimate",
-        "version": "3.0.0-rc.120-governor",
+        "version": "3.0.0-rc.121-governor",
         "variant": NDU3.buildVariant(),
         "author": "D4NNY-W4LK3R",
         "storageSchema": 3,
@@ -4182,7 +4182,7 @@ var NDU3;
     NDU3.DEFAULT_SETTINGS = Object.freeze({
         theme: "cyberpunk", worldChosen: false, fontScale: 1, mode: "browser", fileOrderMode: "fastest",
         displayOrderMode: "newest", fileListLayout: "grouped", failurePolicy: "pause", projectionHz: 6,
-        vaultPosition: "bottom-right", vaultCustomX: 1, vaultCustomY: 1,
+        vaultPosition: "bottom-right", vaultCustomX: 1, vaultCustomY: 1, supportReminder: true,
     });
     function jsonUtf8Bytes(value) {
         const json = JSON.stringify(value);
@@ -5109,6 +5109,43 @@ var NDU3;
         return collectionModKeys?.has(key) ? 'in-collection' : 'missing';
     }
     NDU3.requirementPresence = requirementPresence;
+    /**
+     * 3.0.4: the people behind a set of files, grouped by the uploader's member ID (never by display name: "author" is free text and
+     * can name a team). files: registry files; creditOf(file) -> credit or undefined.
+     * Returns { creators: [{ memberId, name, profileUrl, mods: [{ name, url }] }] (most mods first), unknownMods, totalMods }.
+     */
+    function groupModCreators(files, creditOf) {
+        const byMember = new Map(), unknown = new Set(), seen = new Set();
+        for (const f of files || []) {
+            const modKey = requirementModKey(f);
+            if (!modKey || seen.has(modKey)) continue;
+            seen.add(modKey);
+            const credit = sanitizeModCredit(creditOf(f));
+            if (!credit) { unknown.add(modKey); continue; }
+            if (!byMember.has(credit.memberId)) byMember.set(credit.memberId, { memberId: credit.memberId, name: credit.name,
+                profileUrl: `https://www.nexusmods.com/users/${credit.memberId}`, mods: [] });
+            byMember.get(credit.memberId).mods.push({ name: String(f.modName || `Mod ${f.key.modId}`), url: NDU3.nexusModPageUrl(f) });
+        }
+        const creators = [...byMember.values()].sort((a, b) => b.mods.length - a.mods.length || a.name.localeCompare(b.name, 'en', { sensitivity: 'base' }) || a.memberId - b.memberId);
+        for (const c of creators) c.mods.sort((a, b) => a.name.localeCompare(b.name, 'en', { sensitivity: 'base' }));
+        return { creators, unknownMods: unknown.size, totalMods: seen.size };
+    }
+    NDU3.groupModCreators = groupModCreators;
+    // 3.0.4: the same request also asks who uploaded each mod (Mod.author, Mod.uploader{memberId name} in Nexus's published schema),
+    // so the creators panel costs no extra requests. If Nexus rejects those fields, NDU asks again once without them and stops
+    // asking for this page visit; requirements behave exactly as before.
+    NDU3.REQUIREMENTS_QUERY_CREDITS = 'query($ids:[CompositeDomainWithIdInput!]!,$count:Int){legacyModsByDomain(ids:$ids,count:$count){totalCount nodes{modId game{domainName} author uploader{memberId name} modRequirements{nexusRequirements(count:100){totalCount nodes{modId modName url externalRequirement}} dlcRequirements{gameExpansion{name}}}}}}';
+    NDU3.creditFieldsUsable = true;
+    /** Who made a mod: the uploader's member ID and name (a real account), plus the free-text author label. Undefined when unknown. */
+    function sanitizeModCredit(credit) {
+        const memberId = Number(credit?.memberId);
+        if (!Number.isSafeInteger(memberId) || memberId <= 0) return undefined;
+        const clean = v => String(v || '').replace(/[\u0000-\u001f\u007f]/g, '').replace(/\s+/g, ' ').trim();
+        const name = clean(credit?.name).slice(0, 64);
+        const author = clean(credit?.author).slice(0, 120);
+        return { memberId, name: name || `Member ${memberId}`, ...(author && author !== name ? { author } : {}) };
+    }
+    NDU3.sanitizeModCredit = sanitizeModCredit;
     NDU3.REQUIREMENTS_QUERY = 'query($ids:[CompositeDomainWithIdInput!]!,$count:Int){legacyModsByDomain(ids:$ids,count:$count){totalCount nodes{modId game{domainName} modRequirements{nexusRequirements(count:100){totalCount nodes{modId modName url externalRequirement}} dlcRequirements{gameExpansion{name}}}}}}';
     /** One mod from the API answer -> the record the Files page shows. No author notes are kept. */
     function requirementsFromApiNode(node) {
@@ -5133,21 +5170,28 @@ var NDU3;
         }
         for (const d of reqs?.dlcRequirements || []) add({ name: cleanRequirementName(d?.gameExpansion?.name).slice(0, 120), url: '', kind: 'dlc' });
         const total = Number(reqs?.nexusRequirements?.totalCount);
-        return { status: entries.length ? 'ready' : 'none', entries, source: 'nexus-api', ...(total > 100 ? { truncated: true } : {}) };
+        const credit = sanitizeModCredit({ memberId: node?.uploader?.memberId, name: node?.uploader?.name, author: node?.author });
+        return { status: entries.length ? 'ready' : 'none', entries, source: 'nexus-api', ...(total > 100 ? { truncated: true } : {}), ...(credit ? { credit } : {}) };
     }
     NDU3.requirementsFromApiNode = requirementsFromApiNode;
     /** One request for up to 50 mods. Throws with .status on an HTTP failure and with .api on an answer NDU cannot use. */
     async function lookupModRequirements(targets, signal, endpoint = 'https://api-router.nexusmods.com/graphql') {
+        const withCredits = NDU3.creditFieldsUsable === true;
         const response = await fetch(endpoint, {
             method: 'POST', credentials: 'include', signal,
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ query: NDU3.REQUIREMENTS_QUERY,
+            body: JSON.stringify({ query: withCredits ? NDU3.REQUIREMENTS_QUERY_CREDITS : NDU3.REQUIREMENTS_QUERY,
                 variables: { ids: targets.map(t => ({ gameDomain: t.gameDomain, modId: Number(t.modId) })), count: targets.length } }),
         });
         if (!response.ok) { const e = new Error(`Nexus API HTTP ${response.status}`); e.status = response.status; throw e; }
         let body;
         try { body = await response.json(); } catch { const e = new Error('Nexus API answer could not be read'); e.api = true; throw e; }
         const nodes = body?.data?.legacyModsByDomain?.nodes;
+        if (!Array.isArray(nodes) && withCredits && Array.isArray(body?.errors) && body.errors.length) {
+            // The creator fields were refused: ask once more exactly as 3.0.3 did, and leave them out from now on.
+            NDU3.creditFieldsUsable = false;
+            return lookupModRequirements(targets, signal, endpoint);
+        }
         if (!Array.isArray(nodes)) {
             const e = new Error('Nexus API: ' + String((body?.errors || []).map(x => x?.message).filter(Boolean).join('; ') || 'no mod list in the answer').slice(0, 200));
             e.api = true; throw e;
@@ -5299,7 +5343,7 @@ var NDU3;
                         if (!(Date.now()-Number(row.at)>=0 && Date.now()-Number(row.at)<REQUIREMENTS_TTL_MS)) continue;
                         const older = this.records.get(row.key);
                         if (Number(older?.at || 0)>=Number(row.at)) continue;
-                        this.records.set(row.key, { status:row.status, entries:sanitizeRequirementEntries(row.entries), at:Number(row.at), source:String(row.source || '') });
+                        this.records.set(row.key, { status:row.status, entries:sanitizeRequirementEntries(row.entries), at:Number(row.at), source:String(row.source || ''), ...(sanitizeModCredit(row.credit) ? { credit:sanitizeModCredit(row.credit) } : {}) });
                         changed=true;
                     }
                     if (changed) this.onChange();
@@ -5339,7 +5383,7 @@ var NDU3;
                 if (existing?.status === 'ready' && result.status === 'none') return;
                 const entries = withRequirementTargets(result.entries);
                 if (existing?.status === result.status && JSON.stringify(existing.entries) === JSON.stringify(entries)) return;
-                this.records.set(key,{ status: result.status, entries, at: Date.now(), source: 'live-page' });
+                this.records.set(key,{ status: result.status, entries, at: Date.now(), source: 'live-page', ...(existing?.credit ? { credit: existing.credit } : {}) });
                 this.scheduleSave(); this.onChange();
                 this.renderedObserver?.disconnect(); this.renderedObserver=null;
             };
@@ -5363,7 +5407,7 @@ var NDU3;
                         if (!/^[a-z0-9_-]+:[1-9]\d*$/.test(row?.key || '') || !['ready','none'].includes(row?.status)
                             || !(now - Number(row?.at) >= 0 && now - Number(row?.at) < REQUIREMENTS_TTL_MS)) continue;
                         if (this.records.get(row.key)?.status === 'ready' && row.status !== 'ready') continue;
-                        this.records.set(row.key, { status:row.status, entries:sanitizeRequirementEntries(row.entries), at:Number(row.at), source:String(row.source || '') });
+                        this.records.set(row.key, { status:row.status, entries:sanitizeRequirementEntries(row.entries), at:Number(row.at), source:String(row.source || ''), ...(sanitizeModCredit(row.credit) ? { credit:sanitizeModCredit(row.credit) } : {}) });
                     }
                 } catch { /* No cache is a valid state; the reader stays usable. */ }
                 this.loaded = true;
@@ -5375,7 +5419,7 @@ var NDU3;
             if (this.saveTimer) return;
             this.saveTimer = setTimeout(async () => {
                 this.saveTimer = null;
-                const records = Array.from(this.records, ([key,r]) => ({ key, status:r.status, entries:r.entries, at:r.at, source:r.source }))
+                const records = Array.from(this.records, ([key,r]) => ({ key, status:r.status, entries:r.entries, at:r.at, source:r.source, ...(r.credit ? { credit:r.credit } : {}) }))
                     .filter(r => ['ready','none'].includes(r.status));
                 try {
                     const old = await this.storage.get(REQUIREMENTS_CACHE_KEY);
@@ -5465,7 +5509,8 @@ var NDU3;
                     const record = found.get(target.key);
                     if (record) {
                         // A live page read is kept only where the API has nothing to say.
-                        this.records.set(target.key, { ...record, entries: sanitizeRequirementEntries(record.entries), at: Date.now() });
+                        const credit = sanitizeModCredit(record.credit);
+                        this.records.set(target.key, { status: record.status, entries: sanitizeRequirementEntries(record.entries), source: record.source, ...(record.truncated ? { truncated: true } : {}), ...(credit ? { credit } : {}), at: Date.now() });
                     } else if (this.records.get(target.key)?.status === 'pending') {
                         this.records.set(target.key, { status:'unavailable', entries:[], reason:'Nexus did not return this mod (it may be hidden, removed, or adult content this account does not show). Open the mod page to load its requirements.' });
                     }
@@ -9933,6 +9978,16 @@ ${T("solarpunk")} .ndu-vb-count{color:var(--ndu-ok);background:var(--ndu-bg);bor
 .files-req-missing>summary{cursor:pointer;color:#ff8a8a;font:600 1em/1.4 var(--control)}
 .files-req-missing ul{margin:6px 0 4px;padding-left:18px;display:grid;gap:4px;max-height:220px;overflow-y:auto;overscroll-behavior:contain}
 .files-req-missing a{color:var(--accent)}
+.files-support-summary{margin:0 0 8px;padding:8px 12px;border:1px solid var(--border);border-radius:var(--radius);background:var(--panel2);font:.82em/1.45 var(--body);color:var(--text)}
+.files-support-summary>summary{cursor:pointer;color:var(--accent);font:600 1em/1.4 var(--control)}
+.files-support-summary ul{margin:6px 0 4px;padding-left:18px;display:grid;gap:4px;max-height:260px;overflow-y:auto;overscroll-behavior:contain}
+.files-support-summary a{color:var(--accent)}
+.files-support-summary .files-support-creator{font-weight:600}
+.files-support{display:inline-flex;align-items:center;justify-content:center;font-family:var(--control);white-space:nowrap;text-decoration:none}
+.files-support:focus-visible,.files-support-summary a:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.completion-notice .completion-support{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;padding-top:8px;border-top:1px solid var(--border);color:var(--muted)}
+.completion-notice .completion-support[hidden]{display:none}
+.settings-check{display:flex;gap:8px;align-items:center;cursor:pointer}
 
 .files-guide-alternatives{margin:14px 0 6px;padding:12px;border:1px solid var(--border);border-radius:var(--radius);background:var(--panel2)}
 .files-guide-alternatives>summary{cursor:pointer;color:var(--accent);font-family:var(--control)}
@@ -10110,7 +10165,7 @@ ${NDU3.themeStyles()}
         }
         renderShell() {
             NDU3.installThemeFonts();
-            this.shadow.innerHTML = `<style>${this.css()}</style><div class="shell" data-theme="${this.s.settings.theme}"><div class="dock" id="nduDock"><button class="dock-action" id="dockAction" type="button"></button><button class="launch" id="launch" aria-label="Open NDU Mod Vault" title="Open NDU Mod Vault · drag to reposition"><i class="launch-orb">◈</i><span><b>NDU</b><small>MOD VAULT</small></span><em id="vaultCount">0</em></button></div><div class="overlay" id="overlay"><section class="app" role="dialog" aria-modal="true" aria-labelledby="title" tabindex="-1"><div class="world-watermark" id="nduWorldWatermark" aria-hidden="true"></div><header class="commandbar"><div class="brand"><div class="world-header-symbol" id="nduWorldMark" aria-hidden="true"></div><div class="brand-text"><div class="kicker">NEXUS DOWNLOADER ULTIMATE / SYSTEM ARCHIVE</div><h2 id="title">Mod Vault</h2><small>v${esc(NDU3.IDENTITY.version)}</small></div></div><div class="system-context" aria-live="polite"><small>ACTIVE LOADOUT</small><strong id="shellCollectionName">No collection selected</strong><span id="shellCollectionMeta"></span></div><span class="command-status" id="status" aria-live="polite"></span><div class="command-actions"><button class="icon-btn" data-tab="history" title="Run history" aria-label="Run history">◷</button><button class="icon-btn" data-tab="settings" title="Settings" aria-label="Settings">⚙</button><button class="icon-btn" id="close" title="Close" aria-label="Close">×</button></div></header><nav class="phase-nav" aria-label="NDU workflow">${[["collections", "01", "Vault", "Organize"], ["files", "02", "Files", "Select"], ["review", "03", "Review", "Prepare"], ["run", "04", "Run", "Execute"]].map(([x, index, label, hint]) => `<button type="button" data-tab="${x}" title="${label}" aria-label="${index} ${label}"><span class="nav-index" aria-hidden="true">${index}</span><span class="nav-copy"><span class="nav-name">${label}</span><span class="nav-hint">${hint}</span></span></button>`).join("")}</nav><div class="content" id="content" role="region" aria-label="NDU workspace"></div><footer class="system-footer"><div class="footer-status"><span class="footer-led" aria-hidden="true"></span><strong id="footerLocation">VAULT</strong><span id="footerMessage" aria-live="polite">Ready</span></div><button type="button" class="footer-run" id="footerRun" aria-label="Open run monitor"><span class="run-dot">●</span><span class="run-summary" id="footerRunSummary"></span><span aria-hidden="true">→</span></button><button type="button" class="footer-back" id="shellBack" aria-label="Back to previous NDU view" disabled>← BACK</button></footer></section></div><div class="modal-layer" id="modal"></div><aside id="nduCompletionNotice" class="completion-notice" role="status" aria-live="polite" aria-atomic="true" hidden><button type="button" class="completion-drag-handle" id="nduCompletionDrag" aria-label="Move notification: drag or use arrow keys" title="Drag to move · Arrow keys when focused"><span class="completion-eyebrow">NDU · RUN FINISHED</span><span class="completion-drag-hint" aria-hidden="true">✥ DRAG TO MOVE</span></button><strong id="nduCompletionTitle"></strong><p id="nduCompletionDetail"></p><div class="completion-actions"><button type="button" class="btn" id="nduCompletionDismiss">Dismiss</button><button type="button" class="btn primary" id="nduCompletionView">View Run</button></div></aside><div id="nduSaveNotice" class="save-notice" role="status" aria-live="polite" hidden></div></div>`;
+            this.shadow.innerHTML = `<style>${this.css()}</style><div class="shell" data-theme="${this.s.settings.theme}"><div class="dock" id="nduDock"><button class="dock-action" id="dockAction" type="button"></button><button class="launch" id="launch" aria-label="Open NDU Mod Vault" title="Open NDU Mod Vault · drag to reposition"><i class="launch-orb">◈</i><span><b>NDU</b><small>MOD VAULT</small></span><em id="vaultCount">0</em></button></div><div class="overlay" id="overlay"><section class="app" role="dialog" aria-modal="true" aria-labelledby="title" tabindex="-1"><div class="world-watermark" id="nduWorldWatermark" aria-hidden="true"></div><header class="commandbar"><div class="brand"><div class="world-header-symbol" id="nduWorldMark" aria-hidden="true"></div><div class="brand-text"><div class="kicker">NEXUS DOWNLOADER ULTIMATE / SYSTEM ARCHIVE</div><h2 id="title">Mod Vault</h2><small>v${esc(NDU3.IDENTITY.version)}</small></div></div><div class="system-context" aria-live="polite"><small>ACTIVE LOADOUT</small><strong id="shellCollectionName">No collection selected</strong><span id="shellCollectionMeta"></span></div><span class="command-status" id="status" aria-live="polite"></span><div class="command-actions"><button class="icon-btn" data-tab="history" title="Run history" aria-label="Run history">◷</button><button class="icon-btn" data-tab="settings" title="Settings" aria-label="Settings">⚙</button><button class="icon-btn" id="close" title="Close" aria-label="Close">×</button></div></header><nav class="phase-nav" aria-label="NDU workflow">${[["collections", "01", "Vault", "Organize"], ["files", "02", "Files", "Select"], ["review", "03", "Review", "Prepare"], ["run", "04", "Run", "Execute"]].map(([x, index, label, hint]) => `<button type="button" data-tab="${x}" title="${label}" aria-label="${index} ${label}"><span class="nav-index" aria-hidden="true">${index}</span><span class="nav-copy"><span class="nav-name">${label}</span><span class="nav-hint">${hint}</span></span></button>`).join("")}</nav><div class="content" id="content" role="region" aria-label="NDU workspace"></div><footer class="system-footer"><div class="footer-status"><span class="footer-led" aria-hidden="true"></span><strong id="footerLocation">VAULT</strong><span id="footerMessage" aria-live="polite">Ready</span></div><button type="button" class="footer-run" id="footerRun" aria-label="Open run monitor"><span class="run-dot">●</span><span class="run-summary" id="footerRunSummary"></span><span aria-hidden="true">→</span></button><button type="button" class="footer-back" id="shellBack" aria-label="Back to previous NDU view" disabled>← BACK</button></footer></section></div><div class="modal-layer" id="modal"></div><aside id="nduCompletionNotice" class="completion-notice" role="status" aria-live="polite" aria-atomic="true" hidden><button type="button" class="completion-drag-handle" id="nduCompletionDrag" aria-label="Move notification: drag or use arrow keys" title="Drag to move · Arrow keys when focused"><span class="completion-eyebrow">NDU · RUN FINISHED</span><span class="completion-drag-hint" aria-hidden="true">✥ DRAG TO MOVE</span></button><strong id="nduCompletionTitle"></strong><p id="nduCompletionDetail"></p><p class="completion-support" id="nduCompletionSupport" hidden><span id="nduCompletionSupportText"></span> <button type="button" class="btn slim" id="nduSupportShow">See creators</button><button type="button" class="btn slim ghost" id="nduSupportMute">Don't show again</button></p><div class="completion-actions"><button type="button" class="btn" id="nduCompletionDismiss">Dismiss</button><button type="button" class="btn primary" id="nduCompletionView">View Run</button></div></aside><div id="nduSaveNotice" class="save-notice" role="status" aria-live="polite" hidden></div></div>`;
             this.appRoot = this.shadow.querySelector(".shell");
             this.syncWorldArtwork();
             this.contentRoot = this.shadow.querySelector("#content");
@@ -10130,6 +10185,18 @@ ${NDU3.themeStyles()}
             this.shadow.querySelector("#close")?.addEventListener("click", () => this.close());
             this.bindCompletionNoticeDragging();
             this.shadow.querySelector("#nduCompletionDismiss")?.addEventListener("click", () => this.dismissCompletionNotice());
+            this.shadow.querySelector("#nduSupportShow")?.addEventListener("click", () => {
+                this.dismissCompletionNotice();
+                this.supportPanelOpen = true;
+                this.open("files");
+            });
+            this.shadow.querySelector("#nduSupportMute")?.addEventListener("click", () => {
+                this.s.settings.supportReminder = false;
+                void this.s.persistPreferences();
+                const line = this.shadow.querySelector("#nduCompletionSupport");
+                if (line) line.hidden = true;
+                this.showSaveNotice("Creators reminder turned off. You can turn it back on in Settings.");
+            });
             this.shadow.querySelector("#nduCompletionView")?.addEventListener("click", () => {
                 this.dismissCompletionNotice();
                 this.open("run");
@@ -10433,6 +10500,14 @@ ${NDU3.themeStyles()}
             this.shadow.querySelector("#nduCompletionTitle").textContent = result.title;
             notice.classList.toggle("completion-notice-partial", result.kind === "partial");
             this.shadow.querySelector("#nduCompletionDetail").textContent = result.detail;
+            // 3.0.4: one line about the people who made the mods, after a complete run only, unless turned off.
+            const supportLine = this.shadow.querySelector("#nduCompletionSupport");
+            if (supportLine) {
+                const creators = result.kind === "complete" && this.s.settings.supportReminder !== false ? Number(result.creators) || 0 : 0;
+                supportLine.hidden = creators < 1;
+                if (creators) this.shadow.querySelector("#nduCompletionSupportText").textContent =
+                    `♥ These mods come from ${creators.toLocaleString()} creator${creators === 1 ? "" : "s"}. Endorsing their mods helps them.`;
+            }
             // Always begin in the viewport center; dragging only affects this notice.
             notice.style.left = "";
             notice.style.top = "";
@@ -10998,10 +11073,30 @@ ${NDU3.themeStyles()}
                 }
                 return `<div class="files-req-summary" role="status" aria-live="polite"><span>${line}</span>${unavailable}${gaps}</div>`;
             })();
+            // 3.0.4: who made these mods. The list body is built only while the panel is open.
+            const creatorsHtml = (() => {
+                if (!files.length) return "";
+                const g = NDU3.groupModCreators(files, f => this.requirementsReader.get(f)?.credit);
+                const n = value => Number(value).toLocaleString();
+                const open = this.supportPanelOpen === true;
+                const known = g.creators.length;
+                const label = known ? `♥ Support the ${n(known)} creator${known === 1 ? "" : "s"} behind this collection` : "♥ Support the creators behind this collection";
+                let body = "";
+                if (open) {
+                    const rows = g.creators.map(cr => {
+                        const shown = cr.mods.slice(0, 3).map(m => m.url ? `<a href="${esc(m.url)}" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">${esc(m.name)}</a>` : esc(m.name)).join(", ");
+                        const more = cr.mods.length > 3 ? ` +${n(cr.mods.length - 3)}` : "";
+                        return `<li><a class="files-support-creator" href="${esc(cr.profileUrl)}" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" title="Open ${esc(cr.name)}'s Nexus profile">${esc(cr.name)} ↗</a> <span class="files-req-shared">${n(cr.mods.length)} mod${cr.mods.length === 1 ? "" : "s"}: ${shown}${more}</span></li>`;
+                    }).join("");
+                    const unknown = g.unknownMods ? `<p class="files-req-hint">${n(g.unknownMods)} of ${n(g.totalMods)} mods: creator not known yet. NDU learns it while checking requirements; each file's Support link always works.</p>` : "";
+                    body = `${rows ? `<ul>${rows}</ul>` : ""}${unknown}<p class="files-req-hint">Grouped by the account that uploaded each mod. Endorse their mods, or donate where they accept it, from their profile or mod pages on Nexus. NDU never handles payments.</p>`;
+                }
+                return `<details class="files-support-summary" id="filesSupport" ${open ? "open" : ""}><summary>${label}</summary>${body}</details>`;
+            })();
             const selectedFiles = files.filter(f => this.selected.has(fileKey(f)));
             const selectedBytes = selectedFiles.reduce((n, f) => n + Number(f.sizeBytes || 0), 0);
             const expectedCollectionRevision = c.updatedAt;
-            this.contentRoot.innerHTML = `<div class="view-intro files-intro"><div><div class="kicker">EXACT FILE INVENTORY</div><h2>${esc(c.name)}</h2><p>${files.length} exact files · ${groups.size} matching mods · ${c.source === "official" ? (c.locallyModified ? "Official source · locally modified" : "Official source · editable local list") : "Custom collection"}. Choose files for download, or Delete selected to remove them from this saved list. FILE ORDER is set in Review.</p></div><button type="button" class="btn primary big" id="reviewBtn" ${this.selected.size ? "" : "disabled"}>Review ${this.selected.size} selected →</button></div><div class="file-command files-command"><div class="search-wrap"><label class="mini-label" for="fileSearch">FIND FILES</label><input id="fileSearch" type="search" aria-label="Search collection files" placeholder="Search mods, filenames, versions, descriptions…" value="${esc(this.fileSearch)}"></div><div class="field"><label for="fileListLayout">LIST LAYOUT</label><select id="fileListLayout"><option value="grouped">Grouped by mod</option><option value="files">Individual files</option></select></div><div class="field"><label for="displayOrder">VIEW ORDER</label><select id="displayOrder"><option value="newest">Newest added first</option><option value="collection">Oldest added first</option><option value="largest">Largest first</option><option value="smallest">Smallest first</option><option value="az">A–Z</option><option value="za">Z–A</option></select></div><div class="field files-go-field"><label for="fileGoIndex">GO TO FILE #</label><div class="files-go-inline"><input type="number" id="fileGoIndex" min="1" max="${files.length}" step="1" inputmode="numeric" placeholder="1–${files.length}" aria-describedby="fileGoStatus"><button type="button" class="btn" id="fileGoButton" ${files.length ? "" : "disabled"}>Go</button></div><small class="files-go-status" id="fileGoStatus" role="status" aria-live="polite">Index follows View Order</small></div><details class="tool-menu" id="filesTools" ${this.filesToolsOpen ? "open" : ""}><summary class="btn ghost">Tools ▾</summary><div class="menu-pop"><button class="btn" id="indexExisting" title="Pick your download folder. NDU reads only file names and sizes; nothing is uploaded.">Index existing files…</button><button class="btn" id="deselectExisting" ${alreadyThereSelected ? "" : "disabled"}>Deselect files already in your folder${alreadyThere.length ? ` (${alreadyThereSelected})` : ""}</button><small class="menu-note">${alreadyThere.length ? `${alreadyThere.length} file${alreadyThere.length === 1 ? " is" : "s are"} already in the folder you indexed.` : "Mark files you already have, so you can skip them."}</small></div></details></div><div class="selection-strip files-selection-strip"><span class="selection-summary"><b>${this.selected.size}/${files.length} selected for download</b> · ${fmtBytes(selectedBytes)}${this.etaStripHtml(this.runEstimate(selectedFiles), this.runEstimate(files))}</span><button class="btn slim" id="all">Select all</button><button class="btn slim" id="none">Clear selection</button><button type="button" class="btn danger slim" id="deleteSelected" ${this.selected.size ? "" : "disabled"}>Delete ${this.selected.size} selected</button></div>${c.official ? this.officialEvidenceHtml(c) : ""}<div class="files-guide" role="status">${flatView ? "Individual files ranked globally; unknown sizes appear last. Select or delete files here; choose FILE ORDER in Review." : "Mod groups ranked by combined size; choose Individual files to rank exact files globally. Select or delete saved files here."}${flatView && (viewMode === "smallest" || viewMode === "largest") ? `<button type="button" class="btn slim" id="matchFileOrder" ${this.s.settings.fileOrderMode === viewMode ? "disabled" : ""}>${this.s.settings.fileOrderMode === viewMode ? "FILE ORDER matches" : `Set FILE ORDER: ${viewMode === "smallest" ? "Smallest first" : "Largest first"}`}</button>` : ""}<span>${matching.length} matching files · ${groups.size} mods</span></div>${requirementsSummaryHtml}<div class="list files-grouped-list" id="filelist" aria-label="${flatView ? "Saved collection individual files" : "Saved collection files grouped by mod"}"></div>`;
+            this.contentRoot.innerHTML = `<div class="view-intro files-intro"><div><div class="kicker">EXACT FILE INVENTORY</div><h2>${esc(c.name)}</h2><p>${files.length} exact files · ${groups.size} matching mods · ${c.source === "official" ? (c.locallyModified ? "Official source · locally modified" : "Official source · editable local list") : "Custom collection"}. Choose files for download, or Delete selected to remove them from this saved list. FILE ORDER is set in Review.</p></div><button type="button" class="btn primary big" id="reviewBtn" ${this.selected.size ? "" : "disabled"}>Review ${this.selected.size} selected →</button></div><div class="file-command files-command"><div class="search-wrap"><label class="mini-label" for="fileSearch">FIND FILES</label><input id="fileSearch" type="search" aria-label="Search collection files" placeholder="Search mods, filenames, versions, descriptions…" value="${esc(this.fileSearch)}"></div><div class="field"><label for="fileListLayout">LIST LAYOUT</label><select id="fileListLayout"><option value="grouped">Grouped by mod</option><option value="files">Individual files</option></select></div><div class="field"><label for="displayOrder">VIEW ORDER</label><select id="displayOrder"><option value="newest">Newest added first</option><option value="collection">Oldest added first</option><option value="largest">Largest first</option><option value="smallest">Smallest first</option><option value="az">A–Z</option><option value="za">Z–A</option></select></div><div class="field files-go-field"><label for="fileGoIndex">GO TO FILE #</label><div class="files-go-inline"><input type="number" id="fileGoIndex" min="1" max="${files.length}" step="1" inputmode="numeric" placeholder="1–${files.length}" aria-describedby="fileGoStatus"><button type="button" class="btn" id="fileGoButton" ${files.length ? "" : "disabled"}>Go</button></div><small class="files-go-status" id="fileGoStatus" role="status" aria-live="polite">Index follows View Order</small></div><details class="tool-menu" id="filesTools" ${this.filesToolsOpen ? "open" : ""}><summary class="btn ghost">Tools ▾</summary><div class="menu-pop"><button class="btn" id="indexExisting" title="Pick your download folder. NDU reads only file names and sizes; nothing is uploaded.">Index existing files…</button><button class="btn" id="deselectExisting" ${alreadyThereSelected ? "" : "disabled"}>Deselect files already in your folder${alreadyThere.length ? ` (${alreadyThereSelected})` : ""}</button><small class="menu-note">${alreadyThere.length ? `${alreadyThere.length} file${alreadyThere.length === 1 ? " is" : "s are"} already in the folder you indexed.` : "Mark files you already have, so you can skip them."}</small></div></details></div><div class="selection-strip files-selection-strip"><span class="selection-summary"><b>${this.selected.size}/${files.length} selected for download</b> · ${fmtBytes(selectedBytes)}${this.etaStripHtml(this.runEstimate(selectedFiles), this.runEstimate(files))}</span><button class="btn slim" id="all">Select all</button><button class="btn slim" id="none">Clear selection</button><button type="button" class="btn danger slim" id="deleteSelected" ${this.selected.size ? "" : "disabled"}>Delete ${this.selected.size} selected</button></div>${c.official ? this.officialEvidenceHtml(c) : ""}<div class="files-guide" role="status">${flatView ? "Individual files ranked globally; unknown sizes appear last. Select or delete files here; choose FILE ORDER in Review." : "Mod groups ranked by combined size; choose Individual files to rank exact files globally. Select or delete saved files here."}${flatView && (viewMode === "smallest" || viewMode === "largest") ? `<button type="button" class="btn slim" id="matchFileOrder" ${this.s.settings.fileOrderMode === viewMode ? "disabled" : ""}>${this.s.settings.fileOrderMode === viewMode ? "FILE ORDER matches" : `Set FILE ORDER: ${viewMode === "smallest" ? "Smallest first" : "Largest first"}`}</button>` : ""}<span>${matching.length} matching files · ${groups.size} mods</span></div>${requirementsSummaryHtml}${creatorsHtml}<div class="list files-grouped-list" id="filelist" aria-label="${flatView ? "Saved collection individual files" : "Saved collection files grouped by mod"}"></div>`;
             const searchInput = this.contentRoot.querySelector("#fileSearch");
             searchInput?.addEventListener("input", e => {
                 const old = e.target, a = old.selectionStart, b = old.selectionEnd;
@@ -11060,6 +11155,12 @@ ${NDU3.themeStyles()}
             // rc.119: the Tools menu stays open across the redraws that requirement lookups cause, and closes after a choice.
             const toolsMenu = this.contentRoot.querySelector("#filesTools");
             toolsMenu?.addEventListener("toggle", () => { this.filesToolsOpen = toolsMenu.open; });
+            const supportPanel = this.contentRoot.querySelector("#filesSupport");
+            supportPanel?.addEventListener("toggle", () => {
+                if (supportPanel.open === (this.supportPanelOpen === true)) return;
+                this.supportPanelOpen = supportPanel.open;
+                if (supportPanel.open) this.renderFiles();   // build the list now that it is wanted
+            });
             this.contentRoot.querySelector("#deselectExisting")?.addEventListener("click", () => {
                 for (const k of alreadyThere) this.selected.delete(k);
                 this.filesToolsOpen = false;
@@ -11158,7 +11259,12 @@ ${NDU3.themeStyles()}
                     if (ev?.level === "POSSIBLE_LOCAL_MATCH") return `<span class="files-disk-tag" title="A file with this name but a different size is in the folder you indexed">SAME NAME</span>`;
                     if (ev?.level === "VERIFIED_HISTORY" && !String(ev.note || "").startsWith("vortex")) return `<span class="files-disk-tag" title="NDU downloaded this file in an earlier run">DOWNLOADED BEFORE</span>`;
                     return "";
-                })()}</span>${reqBlock}<span class="files-item-description">${f.description ? esc(f.description) : "No author description available."}</span><span class="files-item-meta">${flatView ? `${esc(f.modName || `Mod ${f.key.modId}`)} · ` : ""}${flatView ? `Size ${sizeLabel}` : sizeLabel} · Version ${esc(f.version || "unknown")} · ${esc(stamp)}${requirement ? ` · ${esc(requirement)}` : ""}</span></span></div><div class="files-item-actions"><button type="button" class="btn slim" data-files-details="${esc(key)}">Full details</button>${guideUrl ? `<a class="btn slim files-install-guide" data-files-guide="${esc(key)}" href="${esc(guideUrl)}" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" aria-label="Open original installation guidance for ${esc(f.displayName || f.fileName)} in a separate window" title="Find installation instructions on the original Nexus Mods page">Install Guide ↗</a>` : ""}<button type="button" class="btn danger slim" data-files-remove="${esc(key)}" aria-label="Remove ${esc(f.displayName || f.fileName)} from this collection">Remove</button></div></div>`;
+                })()}</span>${reqBlock}<span class="files-item-description">${f.description ? esc(f.description) : "No author description available."}</span><span class="files-item-meta">${flatView ? `${esc(f.modName || `Mod ${f.key.modId}`)} · ` : ""}${flatView ? `Size ${sizeLabel}` : sizeLabel} · Version ${esc(f.version || "unknown")} · ${esc(stamp)}${requirement ? ` · ${esc(requirement)}` : ""}</span></span></div><div class="files-item-actions"><button type="button" class="btn slim" data-files-details="${esc(key)}">Full details</button>${guideUrl ? `<a class="btn slim files-install-guide" data-files-guide="${esc(key)}" href="${esc(guideUrl)}" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" aria-label="Open original installation guidance for ${esc(f.displayName || f.fileName)} in a separate window" title="Find installation instructions on the original Nexus Mods page">Install Guide ↗</a>` : ""}${(() => {
+                    const page = NDU3.nexusModPageUrl(f);
+                    if (!page) return "";
+                    const who = req?.credit?.name ? ` by ${req.credit.name}` : "";
+                    return `<a class="btn slim files-support" data-files-support="${esc(key)}" href="${esc(page)}" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" aria-label="Support ${esc(f.modName || "this mod")}${esc(who)}: open its Nexus page in a separate window" title="Open the mod page to endorse it or donate to its creator${esc(who)}">Support ↗</a>`;
+                })()}<button type="button" class="btn danger slim" data-files-remove="${esc(key)}" aria-label="Remove ${esc(f.displayName || f.fileName)} from this collection">Remove</button></div></div>`;
             };
             const bindEntry = (row, entry) => {
                 if (entry.type === "mod") {
@@ -12088,11 +12194,16 @@ officialFileDirective(c, fileKey) {
     <div class="settings-section-head"><div class="kicker">DOWNLOAD SAFETY</div><h3 id="nativeRecoveryHeading">Unresolved browser downloads</h3><p class="muted">If NDU stopped after an uncertain transfer, inspect it here after the Run finishes. Only clear an entry after checking Firefox Downloads and confirming that the matching transfer is stopped. No download is restarted automatically.</p></div>
     <button type="button" class="btn" id="reviewNativeOwners">Review unresolved downloads</button>
   </article>
+  <article class="card settings-panel" aria-labelledby="settingsCreatorsHeading">
+    <div class="settings-section-head"><div class="kicker">CREATORS</div><h3 id="settingsCreatorsHeading">Support the creators</h3><p class="muted">The Files page lists who made the mods in a collection. NDU never handles payments.</p></div>
+    <label class="settings-check"><input type="checkbox" id="supportReminder" ${this.s.settings.supportReminder !== false ? "checked" : ""}> After a complete run, mention the creators in the finish notice</label>
+  </article>
   <details class="settings-support">
     <summary>Support & Diagnostics</summary>
     <div class="settings-support-body"><h3>${esc(NDU3.IDENTITY.name)}</h3><div class="metric"><span>Version</span><b>${esc(NDU3.IDENTITY.version)}</b></div><div class="metric"><span>Author</span><b>${esc(NDU3.IDENTITY.author)}</b></div><p class="muted">Diagnostics remain available on request; no additional information is collected.</p><button type="button" class="btn" id="exportDiag">Export diagnostics</button></div>
   </details>
 </div>`;
+            this.contentRoot.querySelector("#supportReminder")?.addEventListener("change", e => { this.s.settings.supportReminder = e.target.checked; void this.s.persistPreferences(); });
             for (const button of Array.from(this.contentRoot.querySelectorAll("[data-theme-choice]")))
                 button.addEventListener("click", () => {
                     const selectedWorld = button.dataset.themeChoice;
@@ -12362,6 +12473,10 @@ officialFileDirective(c, fileKey) {
                 this.renderRunSnapshot(this.runSnapshot);
                 const completionNotice = NDU3.runCompletionNotice(historyRecord, plan.order.length);
                 if (completionNotice) {
+                    try {
+                        const runFiles = plan.order.map(k => this.s.foundation.registry.get(k)).filter(Boolean);
+                        completionNotice.creators = NDU3.groupModCreators(runFiles, f => this.requirementsReader.get(f)?.credit).creators.length;
+                    } catch { completionNotice.creators = 0; }
                     this.close();
                     this.showCompletionNotice(completionNotice);
                 }
@@ -14334,6 +14449,8 @@ var NDU3;
         if (!["cyberpunk", "artdeco", "brutal", "solarpunk"].includes(settings.theme))
             settings.theme = NDU3.DEFAULT_SETTINGS.theme;
         settings.fontScale = Math.max(.85, Math.min(1.3, Number(settings.fontScale) || 1));
+        // 3.0.4: the one-line creators mention after a complete run; the user can turn it off.
+        if (typeof settings.supportReminder !== "boolean") settings.supportReminder = true;
         settings.projectionHz = Math.max(1, Math.min(10, Number(settings.projectionHz) || 6));
         if (!["bottom-right", "bottom-left", "top-right", "top-left", "right-center", "left-center", "custom"].includes(settings.vaultPosition))
             settings.vaultPosition = "bottom-right";
@@ -14581,7 +14698,8 @@ var NDU3;
         smallLaneEnabled: () => NDU3.SMALL_LANE_ENABLED, buildVariant: NDU3.buildVariant, buildTag: NDU3.buildTag, smallLaneLimitBytes: NDU3.smallLaneLimitBytes, RuntimeRepository: NDU3.RuntimeRepository,
         ModRequirementsReader: NDU3.ModRequirementsReader, parseModRequirementNames:NDU3.parseModRequirementNames,
         requirementModKey:NDU3.requirementModKey, requirementTarget: NDU3.requirementTarget, requirementPresence: NDU3.requirementPresence, requirementsFromApiNode: NDU3.requirementsFromApiNode,
-        lookupModRequirements: NDU3.lookupModRequirements, sanitizeRequirementEntries: NDU3.sanitizeRequirementEntries, withRequirementTargets: NDU3.withRequirementTargets,
+        lookupModRequirements: NDU3.lookupModRequirements, sanitizeRequirementEntries: NDU3.sanitizeRequirementEntries,
+        groupModCreators: NDU3.groupModCreators, sanitizeModCredit: NDU3.sanitizeModCredit, creditFieldsUsable: () => NDU3.creditFieldsUsable, resetCreditFields: () => { NDU3.creditFieldsUsable = true; }, withRequirementTargets: NDU3.withRequirementTargets,
         fullCollectionCompletionNotice: NDU3.fullCollectionCompletionNotice, runCompletionNotice: NDU3.runCompletionNotice, buildRunLog: NDU3.buildRunLog,
         parseInstallationGuideThemeIntent: NDU3.parseInstallationGuideThemeIntent, installationGuideUrl: NDU3.installationGuideUrl, isInstallationGuideNavigationUrl: NDU3.isInstallationGuideNavigationUrl,
         parseExactFileSpotlight: NDU3.parseExactFileSpotlight, locateExactNexusFile: NDU3.locateExactNexusFile, locateInstallationGuideHeading: NDU3.locateInstallationGuideHeading, nexusModPageUrl: NDU3.nexusModPageUrl, nexusFilePageUrl: NDU3.nexusFilePageUrl,
