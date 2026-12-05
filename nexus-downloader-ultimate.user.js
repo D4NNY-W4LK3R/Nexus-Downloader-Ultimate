@@ -5131,6 +5131,12 @@ var NDU3;
         return { creators, unknownMods: unknown.size, totalMods: seen.size };
     }
     NDU3.groupModCreators = groupModCreators;
+    // Nexus pays creators through Donation Points, funded by Premium and ads. This is the address Nexus's help pages give for Premium.
+    NDU3.NEXUS_PREMIUM_URL = "https://next.nexusmods.com/premium";
+    /** False when NDU's last measured run was faster than any capped account (so the account is Premium); true otherwise, including no measurement yet. */
+    function showsPremiumLine(measured) { return measured?.accountCheck !== "uncapped"; }
+    NDU3.showsPremiumLine = showsPremiumLine;
+    NDU3.premiumLineHtml = () => `<p class="files-support-nexus">Nexus funds creators' Donation Points from Premium and ads, and Premium also removes the download speed cap. <a href="${NDU3.NEXUS_PREMIUM_URL}" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" data-support-nexus>Support Nexus Mods with Premium ↗</a></p>`;
     // 3.0.4: the same request also asks who uploaded each mod (Mod.author, Mod.uploader{memberId name} in Nexus's published schema),
     // so the creators panel costs no extra requests. If Nexus rejects those fields, NDU asks again once without them and stops
     // asking for this page visit; requirements behave exactly as before.
@@ -9988,6 +9994,9 @@ ${T("solarpunk")} .ndu-vb-count{color:var(--ndu-ok);background:var(--ndu-bg);bor
 .completion-notice .completion-support{display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;padding-top:8px;border-top:1px solid var(--border);color:var(--muted)}
 .completion-notice .completion-support[hidden]{display:none}
 .settings-check{display:flex;gap:8px;align-items:center;cursor:pointer}
+.files-support-nexus{margin:6px 0;color:var(--muted);font:400 .93em/1.4 var(--body)}
+.files-support-nexus a{color:var(--accent);font-weight:600}
+.files-support-nexus a:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 
 .files-guide-alternatives{margin:14px 0 6px;padding:12px;border:1px solid var(--border);border-radius:var(--radius);background:var(--panel2)}
 .files-guide-alternatives>summary{cursor:pointer;color:var(--accent);font-family:var(--control)}
@@ -11089,7 +11098,7 @@ ${NDU3.themeStyles()}
                         return `<li><a class="files-support-creator" href="${esc(cr.profileUrl)}" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" title="Open ${esc(cr.name)}'s Nexus profile">${esc(cr.name)} ↗</a> <span class="files-req-shared">${n(cr.mods.length)} mod${cr.mods.length === 1 ? "" : "s"}: ${shown}${more}</span></li>`;
                     }).join("");
                     const unknown = g.unknownMods ? `<p class="files-req-hint">${n(g.unknownMods)} of ${n(g.totalMods)} mods: creator not known yet. NDU learns it while checking requirements; each file's Support link always works.</p>` : "";
-                    body = `${rows ? `<ul>${rows}</ul>` : ""}${unknown}<p class="files-req-hint">Grouped by the account that uploaded each mod. Endorse their mods, or donate where they accept it, from their profile or mod pages on Nexus. NDU never handles payments.</p>`;
+                    body = `${NDU3.showsPremiumLine(this.s.measuredSpeed) ? NDU3.premiumLineHtml() : ""}${rows ? `<ul>${rows}</ul>` : ""}${unknown}<p class="files-req-hint">Grouped by the account that uploaded each mod. Endorse their mods, or donate where they accept it, from their profile or mod pages on Nexus. NDU never handles payments.</p>`;
                 }
                 return `<details class="files-support-summary" id="filesSupport" ${open ? "open" : ""}><summary>${label}</summary>${body}</details>`;
             })();
@@ -12197,6 +12206,7 @@ officialFileDirective(c, fileKey) {
   <article class="card settings-panel" aria-labelledby="settingsCreatorsHeading">
     <div class="settings-section-head"><div class="kicker">CREATORS</div><h3 id="settingsCreatorsHeading">Support the creators</h3><p class="muted">The Files page lists who made the mods in a collection. NDU never handles payments.</p></div>
     <label class="settings-check"><input type="checkbox" id="supportReminder" ${this.s.settings.supportReminder !== false ? "checked" : ""}> After a complete run, mention the creators in the finish notice</label>
+    ${NDU3.showsPremiumLine(this.s.measuredSpeed) ? NDU3.premiumLineHtml() : ""}
   </article>
   <details class="settings-support">
     <summary>Support & Diagnostics</summary>
@@ -14699,7 +14709,7 @@ var NDU3;
         ModRequirementsReader: NDU3.ModRequirementsReader, parseModRequirementNames:NDU3.parseModRequirementNames,
         requirementModKey:NDU3.requirementModKey, requirementTarget: NDU3.requirementTarget, requirementPresence: NDU3.requirementPresence, requirementsFromApiNode: NDU3.requirementsFromApiNode,
         lookupModRequirements: NDU3.lookupModRequirements, sanitizeRequirementEntries: NDU3.sanitizeRequirementEntries,
-        groupModCreators: NDU3.groupModCreators, sanitizeModCredit: NDU3.sanitizeModCredit, creditFieldsUsable: () => NDU3.creditFieldsUsable, resetCreditFields: () => { NDU3.creditFieldsUsable = true; }, withRequirementTargets: NDU3.withRequirementTargets,
+        groupModCreators: NDU3.groupModCreators, sanitizeModCredit: NDU3.sanitizeModCredit, showsPremiumLine: NDU3.showsPremiumLine, NEXUS_PREMIUM_URL: NDU3.NEXUS_PREMIUM_URL, creditFieldsUsable: () => NDU3.creditFieldsUsable, resetCreditFields: () => { NDU3.creditFieldsUsable = true; }, withRequirementTargets: NDU3.withRequirementTargets,
         fullCollectionCompletionNotice: NDU3.fullCollectionCompletionNotice, runCompletionNotice: NDU3.runCompletionNotice, buildRunLog: NDU3.buildRunLog,
         parseInstallationGuideThemeIntent: NDU3.parseInstallationGuideThemeIntent, installationGuideUrl: NDU3.installationGuideUrl, isInstallationGuideNavigationUrl: NDU3.isInstallationGuideNavigationUrl,
         parseExactFileSpotlight: NDU3.parseExactFileSpotlight, locateExactNexusFile: NDU3.locateExactNexusFile, locateInstallationGuideHeading: NDU3.locateInstallationGuideHeading, nexusModPageUrl: NDU3.nexusModPageUrl, nexusFilePageUrl: NDU3.nexusFilePageUrl,

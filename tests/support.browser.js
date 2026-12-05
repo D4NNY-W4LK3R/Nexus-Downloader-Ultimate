@@ -109,6 +109,11 @@ async function openFiles(page) {
     });
     assert(ms < 200, ms + " ms");
   });
+  await check("showsPremiumLine: hidden only after a run measured an uncapped (Premium) account", async () => {
+    const r = await T(() => [null, undefined, {}, { accountCheck: "capped" }, { accountCheck: "slow" }, { accountCheck: "uncapped" }].map(m => api.showsPremiumLine(m)));
+    assert.deepStrictEqual(r, [true, true, true, true, true, false]);
+    assert.strictEqual(await T(() => api.NEXUS_PREMIUM_URL), "https://next.nexusmods.com/premium");
+  });
   await check("requirementsFromApiNode: credit from uploader; none when absent; requirements unchanged", async () => {
     const r = await T(() => {
       const base = { modId: 5, game: { domainName: "skyrimspecialedition" }, modRequirements: { nexusRequirements: { totalCount: 1, nodes: [{ modId: 6, modName: "SKSE", url: "", externalRequirement: false }] }, dlcRequirements: [] } };
@@ -170,6 +175,11 @@ async function openFiles(page) {
       assert(!/<b>/.test(opened.html.replace(/&lt;b&gt;/g, "")) || !opened.html.includes("Bob <b>"), "uploader name must be escaped");
       assert(opened.hints.some(h => /1 of 4 mods: creator not known yet/.test(h)), opened.hints.join(" | "));
       assert(opened.hints.some(h => /NDU never handles payments/.test(h)));
+    });
+    const nexus = await ui(B.page, () => qa("#filesSupport [data-support-nexus]").map(a => [a.href, a.target, a.rel, a.closest("p").textContent]));
+    await check(`${theme}: open panel offers one Support Nexus Mods (Premium) link before the creators, new tab, no referrer`, () => {
+      assert.strictEqual(nexus.length, 1); assert.deepStrictEqual(nexus[0].slice(0, 3), ["https://next.nexusmods.com/premium", "_blank", "noopener noreferrer"]);
+      assert(/Donation Points/.test(nexus[0][3]) && /speed cap/.test(nexus[0][3]), nexus[0][3]);
     });
     const links = await ui(B.page, () => qa("[data-files-support]").map(a => [a.dataset.filesSupport, a.href, a.target, a.getAttribute("rel"), a.title]));
     await check(`${theme}: every file row has a Support link to its own mod page (new tab, no referrer), naming the uploader when known`, () => {
@@ -269,6 +279,22 @@ async function openFiles(page) {
     assert.deepStrictEqual(F.errors, []);
   });
   await F.context.close();
+
+  // ---------- Premium line hidden for an uncapped account ----------
+  const P = await openNdu(browser, { store: new Map([["ndu3:measured-speed", JSON.stringify({ schema: 1, speedBps: 9000000, at: Date.now(), accountCheck: "uncapped", source: "speed-check", samples: 0 })]]) });
+  await openFiles(P.page);
+  await ui(P.page, () => q("#filesSupport summary").click());
+  await P.page.waitForFunction(() => globalThis.NDU3.app.ui.shadow.querySelectorAll("#filesSupport li").length > 0, null, { timeout: 5000 });
+  const pFiles = await ui(P.page, () => qa("[data-support-nexus]").length);
+  await ui(P.page, () => ui.open("settings"));
+  const pSettings = await ui(P.page, () => qa("[data-support-nexus]").length);
+  await check("after a run measured an uncapped (Premium) account, no Premium link on the Files page or in Settings", () => { assert.deepStrictEqual([pFiles, pSettings], [0, 0]); assert.deepStrictEqual(P.errors, []); });
+  await P.context.close();
+  const Q = await openNdu(browser, { store: new Map(), seed: false });
+  await ui(Q.page, () => ui.open("settings"));
+  await check("Settings shows the Premium link when no fast run has been measured", async () => { assert.deepStrictEqual(await ui(Q.page, () => qa("[data-support-nexus]").map(a => a.href)), ["https://next.nexusmods.com/premium"]); });
+  await Q.page.screenshot({ path: path.join(OUT, "support_settings.png") });
+  await Q.context.close();
 
   // ---------- settings migration ----------
   for (const [label, saved, want] of [["missing", undefined, true], ["junk", "yes", true], ["false kept", false, true === false]]) {
