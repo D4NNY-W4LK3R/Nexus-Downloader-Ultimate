@@ -326,16 +326,35 @@ async function openFiles(page) {
     await page.goto(url + hash);
     await page.addScriptTag({ content: source });
     await page.waitForTimeout(wait);
-    const r = await page.evaluate(() => ({ lit: [...document.querySelectorAll(".ndu-support-spotlight")].map(e => e.id || e.className.replace(" ndu-support-spotlight", "")), notice: document.querySelector("#ndu-support-notice")?.textContent || "", clicks: window.__clicks || 0, nav: window.__nav, bodyShown: [...document.querySelectorAll(".acc-body")].map(b => !b.hidden), color: document.querySelector(".ndu-support-spotlight")?.style.getPropertyValue("--ndu-support-color") || "" }));
+    const r = await page.evaluate(() => ({ lit: [...document.querySelectorAll(".ndu-support-spotlight")].map(e => e.id || e.className.replace(" ndu-support-spotlight", "")), notice: document.querySelector("#ndu-support-notice")?.textContent || "", clicks: window.__clicks || 0, toggles: window.__toggles || 0, nav: window.__nav, bodyShown: [...document.querySelectorAll(".acc-body")].map(b => !b.hidden), color: document.querySelector(".ndu-support-spotlight")?.style.getPropertyValue("--ndu-support-color") || "" }));
     await context.close(); return { ...r, errors };
   }
   const perms = accordion("Permissions and credits", false, "<p>Credits</p>");
+  // The real Nexus layout (from the live site): <dl class="accordion"><dt>Heading<span class="acc-status"><svg/></span></dt><dd style="display:none">…</dd>.
+  // mode "tap": opens only after mousedown+mouseup+click (jQuery Mobile tap); "mousedown": opens on press; both toggle, like the real page.
+  const nexusDl = (titles, mode) => `<div class="container tab-description"><div class="accordionitems"><dl class="accordion">${titles.map(([t, body]) => `<dt class="clearfix ">\n    ${t}\n    <span class="acc-status"><svg class="icon icon-arrow"></svg></span>\n</dt><dd class="clearfix " style="overflow: hidden; display: none;">${body}</dd>`).join("")}</dl></div></div>
+<script>for (const dt of document.querySelectorAll('dl.accordion > dt')) { let down = false, up = false;
+  const toggle = () => { const dd = dt.nextElementSibling, open = dd.style.display === 'none'; dd.style.display = open ? 'block' : 'none'; dt.classList.toggle('accopen', open); window.__toggles = (window.__toggles || 0) + 1; };
+  ${mode === "tap" ? "dt.addEventListener('mousedown', () => { down = true; }); dt.addEventListener('mouseup', () => { up = down; }); dt.addEventListener('click', () => { if (down && up) toggle(); down = up = false; });" : "dt.addEventListener('mousedown', toggle);"} }</script>`;
   {
     const r = await landing(pageWith(accordion("Requirements", false, "x") + perms + accordion("Donations", false, donationsBody)));
     await check("mod page, Donations closed: NDU expands it once, highlights it, never clicks Donate or Endorse", () => {
       assert.strictEqual(r.clicks, 1); assert.deepStrictEqual(r.lit, ["acc"]); assert.deepStrictEqual(r.bodyShown, [false, false, true]);
       assert.deepStrictEqual(r.nav, []); assert(/donation options/.test(r.notice), r.notice); assert.strictEqual(r.color, "#ffa6dc"); assert.deepStrictEqual(r.errors, []);
     });
+  }
+  for (const mode of ["tap", "mousedown"]) {
+    const html = pageWith(nexusDl([["Requirements", "x"], ["Permissions and credits", "c"], ["Mods using this mod (2213)", "Loading..."], ["Donations", donationsBody]], mode));
+    const r = await landing(html.replace("</main>", "</main>"), { wait: 4000 });
+    await check(`real Nexus layout (dl/dt/dd, opens on ${mode}): Donations opened exactly once and both heading and body highlighted; Donate never clicked`, () => {
+      assert.deepStrictEqual(r.bodyShown, []); // no .acc-body in this layout
+      assert.deepStrictEqual(r.lit, ["clearfix accopen", "clearfix"], JSON.stringify(r)); assert.strictEqual(r.toggles, 1, "opened exactly once");
+      assert.deepStrictEqual(r.nav, []); assert(/donation options/.test(r.notice), r.notice); assert.deepStrictEqual(r.errors, []);
+    });
+  }
+  {
+    const r = await landing(pageWith(nexusDl([["Requirements", "x"], ["Permissions and credits", "c"], ["Changelogs", "v"]], "tap")));
+    await check("real Nexus layout without a Donations section: says the mod lists no donations", () => { assert(/doesn't list donations/.test(r.notice), r.notice); });
   }
   {
     const r = await landing(pageWith(perms + accordion("Donations", true, donationsBody)));

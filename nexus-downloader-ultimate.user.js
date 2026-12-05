@@ -604,30 +604,39 @@ html[data-ndu-guide-intent] ::target-text { background:transparent!important; co
     /** The Donations accordion: { toggle, item, expanded } or null. Matches the heading's own text exactly ("Donations"). */
     function locateDonationsSection(doc) {
         if (!doc?.querySelectorAll) return null;
-        const nodes = Array.from(doc.querySelectorAll('h2,h3,h4,h5,button,summary,[role="button"],[aria-expanded],span,div,p,strong,b')).slice(0, 15000);
+        // Nexus mod pages (checked on the live site, Dec 2026): <dl class="accordion"><dt>Donations …</dt><dd style="display:none">…</dd></dl>;
+        // an open section's <dt> has the class "accopen" and its <dd> is shown. Other layouts are handled generically.
+        const nodes = Array.from(doc.querySelectorAll('dt,h2,h3,h4,h5,button,summary,[role="button"],[aria-expanded],span,div,p,strong,b')).slice(0, 15000);
         for (const node of nodes) {
             if (supportOwnLabel(node) !== "donations" || node.closest?.(SUPPORT_SKIP)) continue;
+            const dt = node.closest?.("dt");
+            if (dt && dt.nextElementSibling?.tagName === "DD") {
+                const dd = dt.nextElementSibling;
+                const view = doc.defaultView || window;
+                const shown = dd.style.display !== "none" && view.getComputedStyle(dd).display !== "none";
+                return { toggle: dt, item: dt, items: [dt, dd], expanded: dt.classList.contains("accopen") || shown };
+            }
             const toggle = node.closest('summary,button,[role="button"],[aria-expanded]') || node;
             const details = toggle.closest("details");
             const item = details || toggle.parentElement || toggle;
             const aria = toggle.getAttribute?.("aria-expanded");
             const expanded = details ? details.open : aria === "true" ? true : aria === "false" ? false : null;
-            return { toggle, item, expanded };
+            return { toggle, item, items: [item], expanded };
         }
         return null;
     }
     NDU3.locateDonationsSection = locateDonationsSection;
-    /** True only when the page is complete and shows "Permissions and credits" but no Donations heading: the mod lists no donations. */
+    /** True only when the page has been parsed and shows "Permissions and credits" but no Donations heading: the mod lists no donations. */
     function donationsAbsent(doc) {
-        if (!doc?.querySelectorAll || doc.readyState !== "complete" || locateDonationsSection(doc)) return false;
-        return Array.from(doc.querySelectorAll('h2,h3,h4,h5,button,summary,[role="button"],span,div,p,strong,b')).slice(0, 15000)
+        if (!doc?.querySelectorAll || doc.readyState === "loading" || locateDonationsSection(doc)) return false;
+        return Array.from(doc.querySelectorAll('dt,h2,h3,h4,h5,button,summary,[role="button"],span,div,p,strong,b')).slice(0, 15000)
             .some(n => supportOwnLabel(n) === "permissions and credits" && !n.closest?.(SUPPORT_SKIP));
     }
     NDU3.donationsAbsent = donationsAbsent;
     /** The page's Endorse control: { el, endorsed } or null. */
     function locateEndorseControl(doc) {
         if (!doc?.querySelectorAll) return null;
-        for (const el of Array.from(doc.querySelectorAll('button,a,[role="button"]')).slice(0, 5000)) {
+        for (const el of Array.from(doc.querySelectorAll('.endorse-mod,#action-endorse a,button,a,[role="button"]')).slice(0, 5000)) {
             if (el.closest?.(SUPPORT_SKIP)) continue;
             const label = normalizeGuideHeading(el.getAttribute("aria-label") || el.textContent || "");
             if (/^(un)?endorsed?\b/.test(label) || /^endorsed?\b/.test(label)) return { el, endorsed: /^endorsed\b|^unendorse/.test(label) };
@@ -645,7 +654,7 @@ html[data-ndu-guide-intent] ::target-text { background:transparent!important; co
 #ndu-support-notice button { position:absolute; top:6px; right:8px; background:none; border:0; color:#fff; font:18px/1 system-ui,sans-serif; cursor:pointer; padding:4px; }
 `;
         (document.head || document.documentElement).append(css);
-        let observer = null, pending = 0, poll = 0, giveUp = 0, absentSince = 0, done = false, expandedOnce = false, highlighted = null, notice = null, activeKey = "";
+        let observer = null, pending = 0, poll = 0, giveUp = 0, absentSince = 0, done = false, openStep = 0, holdUntil = 0, highlighted = [], notice = null, activeKey = "";
         const color = () => getComputedStyle(ui.appRoot).getPropertyValue("--support").trim() || "#ffa6dc";
         const say = text => {
             notice?.remove();
@@ -657,28 +666,47 @@ html[data-ndu-guide-intent] ::target-text { background:transparent!important; co
             notice.append(document.createTextNode(text), close);
             document.body.append(notice);
         };
-        const light = el => {
-            highlighted?.classList.remove("ndu-support-spotlight");
-            highlighted = el; el.classList.add("ndu-support-spotlight"); el.style.setProperty("--ndu-support-color", color());
-            requestAnimationFrame(() => { if (el.isConnected) el.scrollIntoView({ behavior: "smooth", block: "center" }); });
+        const unlight = () => { for (const el of highlighted) el.classList.remove("ndu-support-spotlight"); highlighted = []; };
+        const light = (els) => {
+            unlight();
+            highlighted = (Array.isArray(els) ? els : [els]).filter(Boolean);
+            for (const el of highlighted) { el.classList.add("ndu-support-spotlight"); el.style.setProperty("--ndu-support-color", color()); }
+            const first = highlighted[0];
+            requestAnimationFrame(() => { if (first?.isConnected) first.scrollIntoView({ behavior: "smooth", block: "center" }); });
+        };
+        // One complete tap on the section heading: press, release, click. Nexus's sections react to this sequence (jQuery "tap" on the
+        // <dt>; checked on the live site); ordinary buttons react to the click. Sent once, so a section can never be toggled back shut.
+        const tap = el => {
+            const view = el.ownerDocument?.defaultView || window;
+            for (const type of ["mousedown", "mouseup", "click"]) el.dispatchEvent(new view.MouseEvent(type, { bubbles: true, cancelable: true, view, button: 0, detail: 1 }));
         };
         const stop = () => { observer?.disconnect(); observer = null; clearInterval(poll); poll = 0; clearTimeout(giveUp); giveUp = 0; };
-        const reset = () => { stop(); done = false; expandedOnce = false; absentSince = 0; highlighted?.classList.remove("ndu-support-spotlight"); highlighted = null; notice?.remove(); notice = null; };
+        const reset = () => { stop(); done = false; openStep = 0; holdUntil = 0; absentSince = 0; unlight(); notice?.remove(); notice = null; };
         const update = () => {
             const intent = parseSupportIntent(window.location);
             const key = intent ? `${intent.gameDomain}:${intent.modId}` : "";
             if (key !== activeKey) { reset(); activeKey = key; }
             if (!intent || done) return;
+            if (Date.now() < holdUntil) return;   // an open attempt is still animating
             if (!observer) { observer = new MutationObserver(schedule); observer.observe(document.body || document.documentElement, { childList: true, subtree: true }); }
             if (!poll) poll = setInterval(schedule, 700);
             if (!giveUp) giveUp = setTimeout(() => { if (done) return; done = true; stop(); say("NDU couldn't find this mod's Donations section. You can still endorse the mod on this page; endorsing is free."); }, 15000);
             const found = locateDonationsSection(document);
             if (found) {
-                // Expand once if it is closed (or its state is unknown and nothing inside it is shown yet). Never click Donate.
+                // Open it if it is closed (or its state is unknown and nothing inside it is shown yet): one tap, then wait for the
+                // slide animation. Never Donate, never a second tap.
                 const shown = (found.item.textContent || "").replace(/\s+/g, " ").trim().length > "donations".length + 3;
-                if (!expandedOnce && (found.expanded === false || (found.expanded === null && !shown))) { expandedOnce = true; found.toggle.click(); schedule(); return; }
-                done = true; stop(); light(found.item);
-                say("NDU: here are this mod's donation options. Any donation happens on Nexus; NDU never handles payments.");
+                const closed = found.expanded === false || (found.expanded === null && !shown);
+                if (closed && openStep < 1) {
+                    openStep = 1;
+                    tap(found.toggle);
+                    holdUntil = Date.now() + 650;
+                    setTimeout(schedule, 700);   // Nexus slides the section open; look again after the animation
+                    return;
+                }
+                done = true; stop(); light(found.items || [found.item]);
+                say(closed ? "NDU: this mod's Donations section is highlighted; click its heading to open it. Any donation happens on Nexus; NDU never handles payments."
+                    : "NDU: here are this mod's donation options. Any donation happens on Nexus; NDU never handles payments.");
                 return;
             }
             if (donationsAbsent(document)) {
